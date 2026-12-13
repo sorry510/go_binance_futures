@@ -50,6 +50,8 @@ func TestCompletedIndicatorASTCacheabilityIsConservative(t *testing.T) {
 		{`ema_1h_3.Data[0] > 0`, false},
 		{`let i = 1; ema_1h_3.Data[i] > 0`, false},
 		{`mean(ema_1h_3.Data) > 0`, false},
+		{`len(ema_1h_3.Data)>2 && ema_1h_3.Data[1]>0`, true},
+		{`len(ema_1h_3.Data)>2 && ema_1h_3.Data[0]>0`, false},
 	}
 	for _, tc := range cases {
 		raw, _ := json.Marshal([]Rule{{Name: "rule", Type: "long", Enable: true, Code: tc.code}})
@@ -468,6 +470,68 @@ func TestCurrentFourHourROCAndSupertrendFastPathsMatchLegacy(t *testing.T) {
 			if !reflect.DeepEqual(left[name], right[name]) {
 				t.Fatalf("minute=%d indicator=%s 4h fast-path output differs from legacy", i, name)
 			}
+		}
+	}
+}
+
+func TestReplayBufferMatchesReference(t *testing.T) {
+	for _, group := range []string{"ema", "atr", "adx", "rsi", "mfi", "supertrend", "kc"} {
+		for _, k := range []int{1, 2, 3, 7, 14, 50, 100} {
+			var buf replayBuffer
+			for _, n := range []int{2, 15, 28, 29, 200, 201, 257, 64, 200} {
+				bars := optimizationFixtureBars(n)
+				for i := range bars {
+					v := float64((i*71)%43) / 3.7
+					if i%11 == 0 {
+						v = 0
+					}
+					bars[i].High += v
+					bars[i].Low += v
+					bars[i].Close += v
+					if i > 0 && i%7 == 0 {
+						bars[i] = bars[i-1]
+					}
+				}
+				task := indicatorTask{group: group, item: technology.IndicatorConfig{KlineInterval: "1h", Period: k, Multiplier: 2.7}, price: toKLinePrice(bars)}
+				want, e := calculateIndicatorValue(task)
+				got, err := buf.calculate(task)
+				if (err == nil) != (e == nil) || !reflect.DeepEqual(want, got) {
+					t.Fatalf("mismatch %s k=%d n=%d errors %v / %v", group, k, n, e, err)
+				}
+			}
+		}
+	}
+}
+
+func TestReplayBufferBandsSkipWindows(t *testing.T) {
+	var buf replayBuffer
+	bars := optimizationFixtureBars(700)
+	for i, completed := range []int{200, 200, 201, 215, 244, 450, 251} {
+		p := toKLinePrice(bars[500-completed : 700-completed])
+		p.Close[0] += float64(i + 1)
+		task := indicatorTask{group: "boll", item: technology.IndicatorConfig{KlineInterval: "1h", Period: 20, StdDevMultiplier: 2.2}, price: p}
+		want, e := calculateIndicatorValue(task)
+		got, err := buf.bands(task, completed)
+		if err != nil || e != nil || !reflect.DeepEqual(want, got) {
+			t.Fatalf("band mismatch %d: %v / %v", completed, e, err)
+		}
+	}
+}
+
+func TestReplayBufferDonchianAndInvalidBars(t *testing.T) {
+	var r replayBuffer
+	bars := optimizationFixtureBars(700)
+	for _, i := range []int{200, 201, 240, 241, 400, 413} {
+		price := toKLinePrice(bars[500-i : 700-i])
+		price.High[0] += 27
+		if i == 241 {
+			price.High[7] = price.Low[7] - 1
+		}
+		task := indicatorTask{group: "donchian", price: price, item: technology.IndicatorConfig{KlineInterval: "1h", Period: 20}}
+		want, e := calculateIndicatorValue(task)
+		got, err := r.bands(task, i)
+		if (e == nil) != (err == nil) || !reflect.DeepEqual(want, got) {
+			t.Fatalf("Donchian mismatch %d %v / %v", i, e, err)
 		}
 	}
 }

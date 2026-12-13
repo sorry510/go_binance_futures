@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"sort"
 	"sync"
 
 	"go_binance_futures/feature/strategy/line"
@@ -15,6 +16,8 @@ import (
 )
 
 type cachedKLinePrice struct {
+	columns     replayColumns
+	completed   int
 	windowStart int64
 	limit       int
 	value       line.KLinePrice
@@ -131,6 +134,10 @@ func (builder *historicalEnvironment) indicatorGroups() []indicatorGroup {
 
 func (builder *historicalEnvironment) enableStandardOptimizations(strategyJSON string) {
 	builder.standardOptimizations = true
+	builder.replayKeys = make(map[string]string, len(builder.dataset.Intervals))
+	for _, interval := range builder.dataset.Intervals {
+		builder.replayKeys[interval] = BarSeriesKey(builder.dataset.Symbol, interval)
+	}
 	builder.klinePriceCache = make(map[string]cachedKLinePrice)
 	builder.indicatorCache = make(map[string]cachedIndicatorValue)
 	builder.currentEMACache = make(map[string]cachedCurrentEMA)
@@ -225,6 +232,12 @@ func inspectIndicatorNode(node ast.Node, names map[string]struct{}, result map[s
 			inspectIndicatorNode(arg, names, result)
 		}
 	case *ast.BuiltinNode:
+		// The forming price changes values, but not the number of outputs.
+		if n.Name == "len" && len(n.Arguments) == 1 {
+			if _, ok := indicatorFieldBase(n.Arguments[0], names); ok {
+				return
+			}
+		}
 		for _, arg := range n.Arguments {
 			inspectIndicatorNode(arg, names, result)
 		}
@@ -311,7 +324,7 @@ func indicatorFieldBase(node ast.Node, names map[string]struct{}) (string, bool)
 }
 
 func (builder *historicalEnvironment) indicatorWindowStart(interval string) (int64, bool) {
-	overlay, ok := builder.overlays[BarSeriesKey(builder.dataset.Symbol, interval)]
+	overlay, ok := builder.overlays[builder.replayKey(interval)]
 	if !ok || overlay.OpenTime <= 0 {
 		return 0, false
 	}
@@ -327,34 +340,51 @@ func (builder *historicalEnvironment) cachedKlinePriceSeries(interval string, as
 		return builder.klinePriceSeries(builder.dataset.Symbol, interval, asOf, builder.warmupBars)
 	}
 	entry, exists := builder.klinePriceCache[interval]
+	key := builder.replayKey(interval)
+	overlay := builder.overlays[key]
 	if !exists || entry.windowStart != windowStart || entry.limit != builder.warmupBars || len(entry.value.Close) == 0 {
+		// Shift the full window by the number of newly completed bars.
+		// The finished exchange bar can differ from the last minute overlay.
+		completed := 0
+		if builder.entry != nil || builder.replayBuffers != nil {
+			rows := builder.dataset.Bars[key]
+			completed = sort.Search(len(rows), func(i int) bool { return rows[i].CloseTime > asOf })
+			if completed > 0 && rows[completed-1].OpenTime == windowStart {
+				completed--
+			}
+			delta := completed - entry.completed
+			if exists && delta > 0 && delta < entry.limit && entry.limit == builder.warmupBars && len(entry.value.Close) == entry.limit && rows[entry.completed].OpenTime == entry.windowStart {
+				p := entry.columns.advance(entry.value, delta)
+				entry.value = p
+				for j := 1; j <= delta; j++ {
+					row := rows[completed-j]
+					setReplayPrice(p, j, row, klineQPSDurationSeconds(row))
+				}
+				setReplayPrice(p, 0, overlay, builder.cachedKlineQPSDurationSeconds(overlay))
+				entry.completed = completed
+				entry.windowStart = windowStart
+				builder.klinePriceCache[interval] = entry
+				return p
+			}
+		}
 		value := builder.klinePriceSeries(builder.dataset.Symbol, interval, asOf, builder.warmupBars)
-		builder.klinePriceCache[interval] = cachedKLinePrice{windowStart: windowStart, limit: builder.warmupBars, value: value}
+		builder.klinePriceCache[interval] = cachedKLinePrice{completed: completed, windowStart: windowStart, limit: builder.warmupBars, value: value}
 		return value
 	}
-	overlay, exists := builder.overlays[BarSeriesKey(builder.dataset.Symbol, interval)]
-	if !exists || len(entry.value.Close) == 0 {
-		return builder.klinePriceSeries(builder.dataset.Symbol, interval, asOf, builder.warmupBars)
-	}
-	entry.value.High[0] = overlay.High
-	entry.value.Low[0] = overlay.Low
-	entry.value.Close[0] = overlay.Close
-	entry.value.Open[0] = overlay.Open
-	entry.value.Amount[0] = overlay.QuoteVolume
-	entry.value.TakerBuyAmount[0] = overlay.TakerBuyQuoteVolume
-	if overlay.QuoteVolume > 0 {
-		entry.value.TakerBuyRatio[0] = overlay.TakerBuyQuoteVolume / overlay.QuoteVolume
-	} else {
-		entry.value.TakerBuyRatio[0] = 0
-	}
-	seconds := builder.cachedKlineQPSDurationSeconds(overlay)
-	if seconds > 0 {
-		entry.value.Qps[0] = overlay.QuoteVolume / seconds
-	} else {
-		entry.value.Qps[0] = 0
-	}
-	builder.klinePriceCache[interval] = entry
+	setReplayPrice(entry.value, 0, overlay, builder.cachedKlineQPSDurationSeconds(overlay))
 	return entry.value
+}
+
+func setReplayPrice(p line.KLinePrice, i int, bar Bar, seconds float64) {
+	p.High[i], p.Low[i], p.Close[i], p.Open[i] = bar.High, bar.Low, bar.Close, bar.Open
+	p.Amount[i], p.TakerBuyAmount[i] = bar.QuoteVolume, bar.TakerBuyQuoteVolume
+	p.TakerBuyRatio[i], p.Qps[i] = 0, 0
+	if bar.QuoteVolume > 0 {
+		p.TakerBuyRatio[i] = bar.TakerBuyQuoteVolume / bar.QuoteVolume
+	}
+	if seconds > 0 {
+		p.Qps[i] = bar.QuoteVolume / seconds
+	}
 }
 
 func (builder *historicalEnvironment) addIndicatorsOptimized(env map[string]interface{}, asOf int64) error {
@@ -444,7 +474,7 @@ func (builder *historicalEnvironment) runIndicatorTasks(tasks []indicatorTask) [
 			// arbitrary 1s/trade partial bars. Preserve the exact legacy
 			// calculation for adaptive intrabar conditions.
 			if builder.adaptiveOptimized {
-				results[i].value, results[i].err = calculateIndicatorValue(tasks[i])
+				results[i].value, results[i].err = builder.replayIndicator(tasks[i])
 				continue
 			}
 			switch {
@@ -465,7 +495,7 @@ func (builder *historicalEnvironment) runIndicatorTasks(tasks []indicatorTask) [
 			case tasks[i].group == "supertrend" && tasks[i].windowStart > 0:
 				results[i].value, results[i].err = builder.calculateCurrentSupertrendValue(tasks[i])
 			default:
-				results[i].value, results[i].err = calculateIndicatorValue(tasks[i])
+				results[i].value, results[i].err = builder.replayIndicator(tasks[i])
 			}
 			continue
 		}
@@ -482,9 +512,9 @@ func (builder *historicalEnvironment) runIndicatorTasks(tasks []indicatorTask) [
 	if workers > len(parallel) {
 		workers = len(parallel)
 	}
-	if workers <= 1 || len(parallel) < 2 {
+	if workers <= 1 || len(parallel) < 2 || (builder.replayBuffers != nil && builder.warmupBars <= 256) {
 		for _, index := range parallel {
-			results[index].value, results[index].err = calculateIndicatorValue(tasks[index])
+			results[index].value, results[index].err = builder.replayIndicator(tasks[index])
 		}
 		return results
 	}
@@ -495,7 +525,7 @@ func (builder *historicalEnvironment) runIndicatorTasks(tasks []indicatorTask) [
 		go func() {
 			defer wg.Done()
 			for index := range jobs {
-				results[index].value, results[index].err = calculateIndicatorValue(tasks[index])
+				results[index].value, results[index].err = builder.replayIndicator(tasks[index])
 			}
 		}()
 	}
@@ -514,7 +544,7 @@ func (builder *historicalEnvironment) calculateCurrentROCValue(task indicatorTas
 	}
 	entry, ok := builder.currentROCCache[item.Name]
 	if !ok || entry.windowStart != task.windowStart || entry.interval != item.KlineInterval || entry.period != item.Period || len(entry.value.Data) == 0 {
-		value, err := calculateIndicatorValue(task)
+		value, err := builder.replayIndicator(task)
 		if err != nil {
 			return value, err
 		}
@@ -529,9 +559,13 @@ func (builder *historicalEnvironment) calculateCurrentROCValue(task indicatorTas
 	if previousClose == 0 {
 		return calculateIndicatorValue(task)
 	}
-	entry.value.Data[0] = (p.Close[0] - previousClose) / previousClose * 100
-	builder.currentROCCache[item.Name] = entry
+	entry.update(p)
 	return entry.value, nil
+}
+
+func (entry *cachedCurrentROC) update(p line.KLinePrice) {
+	previousClose := p.Close[entry.period]
+	entry.value.Data[0] = (p.Close[0] - previousClose) / previousClose * 100
 }
 
 func (builder *historicalEnvironment) calculateCurrentBOLLValue(task indicatorTask) (interface{}, error) {
@@ -541,7 +575,7 @@ func (builder *historicalEnvironment) calculateCurrentBOLLValue(task indicatorTa
 	}
 	entry, ok := builder.currentBOLLCache[item.Name]
 	if !ok || entry.windowStart != task.windowStart || entry.interval != item.KlineInterval || entry.period != item.Period || entry.stdDev != item.StdDevMultiplier || len(entry.value.High) == 0 || len(entry.value.Mid) == 0 || len(entry.value.Low) == 0 {
-		value, err := calculateIndicatorValue(task)
+		value, err := builder.replayIndicator(task)
 		if err != nil {
 			return value, err
 		}
@@ -552,22 +586,12 @@ func (builder *historicalEnvironment) calculateCurrentBOLLValue(task indicatorTa
 		builder.currentBOLLCache[item.Name] = cachedCurrentBOLL{windowStart: task.windowStart, interval: item.KlineInterval, period: item.Period, stdDev: item.StdDevMultiplier, value: config}
 		return config, nil
 	}
-	sum := 0.0
-	for i := item.Period - 1; i >= 0; i-- {
-		sum += p.Close[i]
-	}
-	middle := sum / float64(item.Period)
-	sumOfSquares := 0.0
-	for i := item.Period - 1; i >= 0; i-- {
-		deviation := p.Close[i] - middle
-		sumOfSquares += deviation * deviation
-	}
-	standardDeviation := math.Sqrt(sumOfSquares / float64(item.Period))
-	entry.value.Mid[0] = middle
-	entry.value.High[0] = middle + item.StdDevMultiplier*standardDeviation
-	entry.value.Low[0] = middle - item.StdDevMultiplier*standardDeviation
-	builder.currentBOLLCache[item.Name] = entry
+	entry.update(p)
 	return entry.value, nil
+}
+
+func (entry *cachedCurrentBOLL) update(p line.KLinePrice) {
+	entry.value.High[0], entry.value.Mid[0], entry.value.Low[0] = bandAt(p.Close, entry.period, entry.stdDev)
 }
 
 func (builder *historicalEnvironment) calculateCurrentDonchianValue(task indicatorTask) (interface{}, error) {
@@ -577,7 +601,7 @@ func (builder *historicalEnvironment) calculateCurrentDonchianValue(task indicat
 	}
 	entry, ok := builder.currentDonchianCache[item.Name]
 	if !ok || entry.windowStart != task.windowStart || entry.interval != item.KlineInterval || entry.period != item.Period || len(entry.value.High) == 0 || len(entry.value.Mid) == 0 || len(entry.value.Low) == 0 {
-		value, err := calculateIndicatorValue(task)
+		value, err := builder.replayIndicator(task)
 		if err != nil {
 			return value, err
 		}
@@ -588,8 +612,13 @@ func (builder *historicalEnvironment) calculateCurrentDonchianValue(task indicat
 		builder.currentDonchianCache[item.Name] = cachedCurrentDonchian{windowStart: task.windowStart, interval: item.KlineInterval, period: item.Period, value: config}
 		return config, nil
 	}
+	entry.update(p)
+	return entry.value, nil
+}
+
+func (entry *cachedCurrentDonchian) update(p line.KLinePrice) {
 	upper, lower := p.High[0], p.Low[0]
-	for i := 1; i < item.Period; i++ {
+	for i := 1; i < entry.period; i++ {
 		if p.High[i] > upper {
 			upper = p.High[i]
 		}
@@ -600,8 +629,6 @@ func (builder *historicalEnvironment) calculateCurrentDonchianValue(task indicat
 	entry.value.High[0] = upper
 	entry.value.Low[0] = lower
 	entry.value.Mid[0] = (upper + lower) / 2
-	builder.currentDonchianCache[item.Name] = entry
-	return entry.value, nil
 }
 
 func (builder *historicalEnvironment) calculateCurrentKCValue(task indicatorTask) (interface{}, error) {
@@ -611,7 +638,7 @@ func (builder *historicalEnvironment) calculateCurrentKCValue(task indicatorTask
 	}
 	entry, ok := builder.currentKCCache[item.Name]
 	if !ok || entry.windowStart != task.windowStart || entry.interval != item.KlineInterval || entry.period != item.Period || entry.multiplier != item.Multiplier || len(entry.value.High) < 2 || len(entry.value.Mid) < 2 || len(entry.value.Low) < 2 {
-		value, err := calculateIndicatorValue(task)
+		value, err := builder.replayIndicator(task)
 		if err != nil {
 			return value, err
 		}
@@ -626,15 +653,18 @@ func (builder *historicalEnvironment) calculateCurrentKCValue(task indicatorTask
 		builder.currentKCCache[item.Name] = cachedCurrentKC{windowStart: task.windowStart, interval: item.KlineInterval, period: item.Period, multiplier: item.Multiplier, previousClose: p.Close[1], previousATR: completedATR[0], value: config}
 		return config, nil
 	}
-	alpha := 2.0 / (float64(item.Period) + 1.0)
-	middle := alpha*p.Close[0] + (1.0-alpha)*entry.value.Mid[1]
-	trueRange := math.Max(p.High[0]-p.Low[0], math.Max(math.Abs(p.High[0]-entry.previousClose), math.Abs(p.Low[0]-entry.previousClose)))
-	atr := (entry.previousATR*float64(item.Period-1) + trueRange) / float64(item.Period)
-	entry.value.Mid[0] = middle
-	entry.value.High[0] = middle + item.Multiplier*atr
-	entry.value.Low[0] = middle - item.Multiplier*atr
-	builder.currentKCCache[item.Name] = entry
+	entry.update(p)
 	return entry.value, nil
+}
+
+func (entry *cachedCurrentKC) update(p line.KLinePrice) {
+	alpha := 2.0 / (float64(entry.period) + 1.0)
+	middle := float64(alpha*p.Close[0]) + (1.0-alpha)*entry.value.Mid[1]
+	trueRange := math.Max(p.High[0]-p.Low[0], math.Max(math.Abs(p.High[0]-entry.previousClose), math.Abs(p.Low[0]-entry.previousClose)))
+	atr := (entry.previousATR*float64(entry.period-1) + trueRange) / float64(entry.period)
+	entry.value.Mid[0] = middle
+	entry.value.High[0] = middle + entry.multiplier*atr
+	entry.value.Low[0] = middle - entry.multiplier*atr
 }
 
 func (builder *historicalEnvironment) calculateCurrentSupertrendValue(task indicatorTask) (interface{}, error) {
@@ -644,7 +674,7 @@ func (builder *historicalEnvironment) calculateCurrentSupertrendValue(task indic
 	}
 	entry, ok := builder.currentSupertrendCache[item.Name]
 	if !ok || entry.windowStart != task.windowStart || entry.interval != item.KlineInterval || entry.period != item.Period || entry.multiplier != item.Multiplier || len(entry.value.Data) < 2 || len(entry.value.Trend) < 2 {
-		value, err := calculateIndicatorValue(task)
+		value, err := builder.replayIndicator(task)
 		if err != nil {
 			return value, err
 		}
@@ -659,11 +689,16 @@ func (builder *historicalEnvironment) calculateCurrentSupertrendValue(task indic
 		builder.currentSupertrendCache[item.Name] = cachedCurrentSupertrend{windowStart: task.windowStart, interval: item.KlineInterval, period: item.Period, multiplier: item.Multiplier, previousClose: p.Close[1], previousATR: previousATR, previousFinalUpper: previousUpper, previousFinalLower: previousLower, previousTrend: previousTrend, value: config}
 		return config, nil
 	}
+	entry.update(p)
+	return entry.value, nil
+}
+
+func (entry *cachedCurrentSupertrend) update(p line.KLinePrice) {
 	trueRange := math.Max(p.High[0]-p.Low[0], math.Max(math.Abs(p.High[0]-entry.previousClose), math.Abs(p.Low[0]-entry.previousClose)))
-	atr := (entry.previousATR*float64(item.Period-1) + trueRange) / float64(item.Period)
+	atr := (entry.previousATR*float64(entry.period-1) + trueRange) / float64(entry.period)
 	midpoint := (p.High[0] + p.Low[0]) / 2
-	basicUpper := midpoint + item.Multiplier*atr
-	basicLower := midpoint - item.Multiplier*atr
+	basicUpper := midpoint + entry.multiplier*atr
+	basicLower := midpoint - entry.multiplier*atr
 	finalUpper := entry.previousFinalUpper
 	if basicUpper < entry.previousFinalUpper || entry.previousClose > entry.previousFinalUpper {
 		finalUpper = basicUpper
@@ -690,8 +725,6 @@ func (builder *historicalEnvironment) calculateCurrentSupertrendValue(task indic
 	}
 	entry.value.Data[0] = data
 	entry.value.Trend[0] = trend
-	builder.currentSupertrendCache[item.Name] = entry
-	return entry.value, nil
 }
 
 func completedSupertrendState(high, low, close []float64, period int, multiplier float64) (latestATR, finalUpper, finalLower, trend float64, err error) {
@@ -764,7 +797,7 @@ func (builder *historicalEnvironment) calculateCurrentEMAValue(task indicatorTas
 
 	entry, ok := builder.currentEMACache[item.Name]
 	if !ok || entry.windowStart != task.windowStart || entry.interval != item.KlineInterval || entry.period != item.Period || len(entry.value.Data) < 2 {
-		value, err := calculateIndicatorValue(task)
+		value, err := builder.replayIndicator(task)
 		if err != nil {
 			return value, err
 		}
@@ -781,10 +814,13 @@ func (builder *historicalEnvironment) calculateCurrentEMAValue(task indicatorTas
 		return config, nil
 	}
 
-	alpha := 2.0 / (float64(item.Period) + 1.0)
-	entry.value.Data[0] = alpha*p.Close[0] + (1.0-alpha)*entry.value.Data[1]
-	builder.currentEMACache[item.Name] = entry
+	entry.update(p)
 	return entry.value, nil
+}
+
+func (entry *cachedCurrentEMA) update(p line.KLinePrice) {
+	alpha := 2.0 / (float64(entry.period) + 1.0)
+	entry.value.Data[0] = float64(alpha*p.Close[0]) + (1.0-alpha)*entry.value.Data[1]
 }
 
 func (builder *historicalEnvironment) calculateCurrentRSIValue(task indicatorTask) (interface{}, error) {
@@ -795,7 +831,7 @@ func (builder *historicalEnvironment) calculateCurrentRSIValue(task indicatorTas
 
 	entry, ok := builder.currentRSICache[item.Name]
 	if !ok || entry.windowStart != task.windowStart || entry.interval != item.KlineInterval || entry.period != item.Period || len(entry.value.Data) < 2 {
-		value, err := calculateIndicatorValue(task)
+		value, err := builder.replayIndicator(task)
 		if err != nil {
 			return value, err
 		}
@@ -819,6 +855,11 @@ func (builder *historicalEnvironment) calculateCurrentRSIValue(task indicatorTas
 		return config, nil
 	}
 
+	entry.update(p)
+	return entry.value, nil
+}
+
+func (entry *cachedCurrentRSI) update(p line.KLinePrice) {
 	gain, loss := 0.0, 0.0
 	diff := p.Close[0] - entry.previousClose
 	if diff > 0 {
@@ -826,12 +867,10 @@ func (builder *historicalEnvironment) calculateCurrentRSIValue(task indicatorTas
 	} else {
 		loss = math.Abs(diff)
 	}
-	period := float64(item.Period)
-	avgGain := ((entry.avgGain * float64(item.Period-1)) + gain) / period
-	avgLoss := ((entry.avgLoss * float64(item.Period-1)) + loss) / period
+	period := float64(entry.period)
+	avgGain := ((entry.avgGain * float64(entry.period-1)) + gain) / period
+	avgLoss := ((entry.avgLoss * float64(entry.period-1)) + loss) / period
 	entry.value.Data[0] = rsiValue(avgGain, avgLoss)
-	builder.currentRSICache[item.Name] = entry
-	return entry.value, nil
 }
 
 func completedRSIState(prices []float64, period int) (float64, float64, error) {
@@ -888,7 +927,7 @@ func (builder *historicalEnvironment) calculateCurrentADXValue(task indicatorTas
 
 	entry, ok := builder.currentADXCache[item.Name]
 	if !ok || entry.windowStart != task.windowStart || entry.interval != item.KlineInterval || entry.period != item.Period || len(entry.value.ADX) < 2 || len(entry.value.PlusDI) < 2 || len(entry.value.MinusDI) < 2 {
-		value, err := calculateIndicatorValue(task)
+		value, err := builder.replayIndicator(task)
 		if err != nil {
 			return value, err
 		}
@@ -916,6 +955,11 @@ func (builder *historicalEnvironment) calculateCurrentADXValue(task indicatorTas
 		return config, nil
 	}
 
+	entry.update(p)
+	return entry.value, nil
+}
+
+func (entry *cachedCurrentADX) update(p line.KLinePrice) {
 	trueRange := math.Max(p.High[0]-p.Low[0], math.Max(math.Abs(p.High[0]-entry.previousClose), math.Abs(p.Low[0]-entry.previousClose)))
 	upMove := p.High[0] - entry.previousHigh
 	downMove := entry.previousLow - p.Low[0]
@@ -925,10 +969,10 @@ func (builder *historicalEnvironment) calculateCurrentADXValue(task indicatorTas
 	} else if downMove > upMove && downMove > 0 {
 		minusDM = downMove
 	}
-	period := float64(item.Period)
-	smoothedTR := (entry.smoothedTR*float64(item.Period-1) + trueRange) / period
-	smoothedPlusDM := (entry.smoothedPlusDM*float64(item.Period-1) + plusDM) / period
-	smoothedMinusDM := (entry.smoothedMinusDM*float64(item.Period-1) + minusDM) / period
+	period := float64(entry.period)
+	smoothedTR := (entry.smoothedTR*float64(entry.period-1) + trueRange) / period
+	smoothedPlusDM := (entry.smoothedPlusDM*float64(entry.period-1) + plusDM) / period
+	smoothedMinusDM := (entry.smoothedMinusDM*float64(entry.period-1) + minusDM) / period
 	plusDI, minusDI, dx := 0.0, 0.0, 0.0
 	if smoothedTR != 0 {
 		plusDI = 100 * smoothedPlusDM / smoothedTR
@@ -940,9 +984,7 @@ func (builder *historicalEnvironment) calculateCurrentADXValue(task indicatorTas
 	}
 	entry.value.PlusDI[0] = plusDI
 	entry.value.MinusDI[0] = minusDI
-	entry.value.ADX[0] = (entry.previousADX*float64(item.Period-1) + dx) / period
-	builder.currentADXCache[item.Name] = entry
-	return entry.value, nil
+	entry.value.ADX[0] = (entry.previousADX*float64(entry.period-1) + dx) / period
 }
 
 func completedADXDirectionalState(high, low, close []float64, period int) (float64, float64, float64, error) {

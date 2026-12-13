@@ -53,6 +53,7 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 	if strategy.Version == "" {
 		strategy.Version = strategyservice.StrategySnapshotHash(strategy.TechnologyJSON, strategy.StrategyJSON)
 	}
+	var machines []vm.VM
 	var rules []Rule
 	if err := json.Unmarshal([]byte(strategy.StrategyJSON), &rules); err != nil {
 		return Result{}, fmt.Errorf("decode strategy rules: %w", err)
@@ -67,6 +68,10 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 	}
 	if mode == ResolutionModeStandard && !engine.disableStandardOptimizations {
 		environment.enableStandardOptimizations(strategy.StrategyJSON)
+		environment.prepareReplayBuffers()
+		environment.entry = newEntryWindow(environment, rules)
+		environment.exit = newRuleWindow(environment, rules, true)
+		machines = make([]vm.VM, len(rules))
 	} else if mode == ResolutionModeAdaptive && !engine.disableAdaptiveOptimizations {
 		environment.enableStandardOptimizations(strategy.StrategyJSON)
 		environment.adaptiveOptimized = true
@@ -81,7 +86,7 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 	if progress != nil {
 		progress(0, len(bars))
 	}
-	result := Result{DatasetID: dataset.DatasetID, DatasetSpecHash: dataset.DatasetSpecHash, DataHash: dataset.DataHash, StrategyVersion: strategy.Version, EngineVersion: engineVersion, MarketConditionModel: MarketConditionModel, ResolutionMode: mode, ResolutionModel: resolutionModel, Trades: []Trade{}, Events: []AuditEvent{}, Equity: make([]EquityPoint, 0, len(bars))}
+	result := Result{DatasetID: dataset.DatasetID, DatasetSpecHash: dataset.DatasetSpecHash, DataHash: dataset.DataHash, StrategyVersion: strategy.Version, EngineVersion: engineVersion, MarketConditionModel: MarketConditionModel, ResolutionMode: mode, ResolutionModel: resolutionModel, Trades: []Trade{}, Events: []AuditEvent{}, Equity: make([]EquityPoint, len(bars))}
 	adaptiveState := adaptiveRunState{factory: engine.ResolutionProviderFactory, activity: engine.ResolutionActivity}
 	if mode == ResolutionModeAdaptive {
 		adaptiveState.prepareCloseProfiles(rules)
@@ -93,7 +98,6 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 	var pending *PendingAction
 	fundingIndex := 0
 	eventSeq := 0
-	equitySeq := 0
 	compiled := map[int]*vm.Program{}
 	addEvent := func(at int64, typ, action, side string, price, qty float64, data any) {
 		eventSeq++
@@ -121,7 +125,8 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 			addEvent(fund.FundingTime, "position", "funding", position.Side, mark, position.Quantity, map[string]any{"funding_rate": fund.FundingRate, "funding_pnl": payment})
 		}
 	}
-	for index, bar := range bars {
+	for index := 0; index < len(bars); index++ {
+		bar := &bars[index]
 		if err := ctx.Err(); err != nil {
 			return Result{}, err
 		}
@@ -172,7 +177,7 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 			}
 		}
 		if mode == ResolutionModeAdaptive && position != nil {
-			decision, adaptiveErr := adaptiveState.evaluateROIClose(ctx, dataset, environment, bar, position, cash, config, rules, compiled, advanceFunding)
+			decision, adaptiveErr := adaptiveState.evaluateROIClose(ctx, dataset, environment, *bar, position, cash, config, rules, compiled, advanceFunding)
 			if adaptiveErr != nil {
 				return Result{}, adaptiveErr
 			}
@@ -197,14 +202,49 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 		// Evaluate minute-close strategy rules with the same K-line time semantics as live
 		// InitParseEnv: [0] is the currently forming interval reconstructed only from
 		// 1m data observed through this minute, while [1] is the latest completed bar.
-		if warmupAvailable && bar.CloseTime >= warmupReadyAt {
-			env, condition, envErr := environment.BuildMinuteClose(bar.CloseTime, bar, position, cash, config)
+		ready := warmupAvailable && bar.CloseTime >= warmupReadyAt
+		if w := environment.entry; ready && w != nil && position == nil && pending == nil && w.skipUntil != 0 {
+			// Only flat, continuous minutes can share an equity value.
+			// The next event resumes normal processing at the exact boundary.
+			start := index
+			for index < len(bars) {
+				m := &bars[index]
+				if m.CloseTime >= w.skipUntil || m.Interval != "1m" || index == 0 || m.OpenTime != bars[index-1].OpenTime+60000 || m.CloseTime != m.OpenTime+59999 {
+					break
+				}
+				if err := ctx.Err(); err != nil {
+					return Result{}, err
+				}
+				point := &result.Equity[index]
+				point.Sequence, point.BarTime = index+1, m.CloseTime
+				point.Equity, point.Cash, point.DrawdownPct = cash, cash, result.Equity[start-1].DrawdownPct
+				index++
+				if progress != nil {
+					progress(index, len(bars))
+				}
+			}
+			w.skipUntil = 0
+			if index > start {
+				advanceFunding(bars[index-1].CloseTime, bars[index-1].Close)
+				if index < len(bars) {
+					environment.catchUpOverlays(bars[start:index], bars[index])
+				}
+				index--
+				continue
+			}
+		}
+		if ready && machines != nil && position != nil && closeGateReason(grossROI(position, bar.Close, config.Leverage), config) == "" && (environment.entry != nil || environment.canSkipIndicators(bar.CloseTime)) {
+			if err := environment.advanceClosedGate(*bar); err != nil {
+				return Result{}, err
+			}
+		} else if ready {
+			env, condition, envErr := environment.BuildMinuteClose(bar.CloseTime, *bar, position, cash, config)
 			if envErr == nil {
 				if position != nil {
 					roi, _ := env["ROI"].(float64)
 					gateReason := closeGateReason(roi, config)
 					if gateReason != "" {
-						rule, ok, evalErr := evaluateRules(rules, position.Side, env, compiled, true)
+						rule, ok, evalErr := evaluateWindowRules(rules, position.Side, env, compiled, true, environment.exit, machines)
 						if evalErr != nil {
 							return Result{}, evalErr
 						}
@@ -215,9 +255,16 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 					}
 				}
 				if position == nil && pending == nil {
-					rule, ok, evalErr := evaluateRules(rules, "", env, compiled, false)
+					if environment.entry != nil {
+						environment.entry.readLive = false
+						environment.entry.observed = 0
+					}
+					rule, ok, evalErr := evaluateWindowRules(rules, "", env, compiled, false, environment.entry, machines)
 					if evalErr != nil {
 						return Result{}, evalErr
+					}
+					if !ok && environment.entry != nil {
+						environment.entry.cacheNegative()
 					}
 					if ok {
 						side := "LONG"
@@ -241,12 +288,11 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 		if peak > 0 {
 			dd = (peak - equity) / peak * 100
 		}
-		equitySeq++
 		side := ""
 		if position != nil {
 			side = position.Side
 		}
-		result.Equity = append(result.Equity, EquityPoint{Sequence: equitySeq, BarTime: bar.CloseTime, Equity: equity, Cash: cash, UnrealizedPnL: unrealized, DrawdownPct: dd, PositionSide: side})
+		result.Equity[index] = EquityPoint{Sequence: index + 1, BarTime: bar.CloseTime, Equity: equity, Cash: cash, UnrealizedPnL: unrealized, DrawdownPct: dd, PositionSide: side}
 		if index == len(bars)-1 && position != nil {
 			action := PendingAction{Action: "close", Side: position.Side, StrategyName: "end_of_data", StrategyType: "end_of_data", StrategyHash: strategyservice.RuleHash("end_of_data")}
 			trade, newCash := closePosition(*position, dataset.Symbol, bar.CloseTime, bar.Close, "end_of_data", action, config, cash, len(result.Trades)+1)
@@ -281,6 +327,9 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 }
 
 func evaluateRules(rules []Rule, side string, env map[string]interface{}, cache map[int]*vm.Program, closing bool) (Rule, bool, error) {
+	return evaluateWindowRules(rules, side, env, cache, closing, nil, nil)
+}
+func evaluateWindowRules(rules []Rule, side string, env map[string]interface{}, cache map[int]*vm.Program, closing bool, window *entryWindow, machines []vm.VM) (Rule, bool, error) {
 	for index, rule := range rules {
 		if !rule.Enable {
 			continue
@@ -305,7 +354,15 @@ func evaluateRules(rules []Rule, side string, env map[string]interface{}, cache 
 			program = compiled
 			cache[index] = program
 		}
-		value, err := expr.Run(program, env)
+		var value any
+		var err error
+		if window != nil {
+			value, err = window.run(index, program, env)
+		} else if machines != nil {
+			value, err = machines[index].Run(program, env)
+		} else {
+			value, err = expr.Run(program, env)
+		}
 		if err != nil {
 			return Rule{}, false, fmt.Errorf("run strategy %s: %w", rule.Name, err)
 		}
