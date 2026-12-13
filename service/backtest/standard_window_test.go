@@ -23,7 +23,7 @@ func TestEntryWindowParity(t *testing.T) {
 		{"static", "ema_1h_3.Data[1] > 0", true},
 		{"live", `let a=mean(kline_1h.Close[1:4]);let b=kline_1h.Close[0];let c=a>0?min([a,ema_1h_3.Data[1]]):0; b>c && NowTime % 3600000 >= 1800000`, true},
 		{"price", "NowPrice > 0", true},
-		{"unknown", "SystemStartTime > 0", false},
+		{"start", "SystemStartTime > 0", true},
 		{"dynamic", "kline_1h.Close[NowTime % 2] > 0", true},
 		{"current", "ema_1h_3.Data[0] > 0", true},
 		{"slice", "mean(kline_1h.Close[0:3]) > 0", true},
@@ -177,6 +177,11 @@ func TestBoundExpressionsMatchExprEachMinute(t *testing.T) {
 	bars := d.Bars[BarSeriesKey("BTCUSDT", "1m")]
 	d.Funding = []Funding{{FundingTime: bars[490].CloseTime, FundingRate: -0.001}, {FundingTime: bars[500].CloseTime, FundingRate: -0.001}, {FundingTime: bars[610].CloseTime, FundingRate: -0.001}, {FundingTime: bars[623].CloseTime, FundingRate: 0.003}}
 	codes := []string{
+		`let prices=map(kline_1h.Close[0:4], #*NowPrice); first(prices)>=last(prices) && len(prices)==4`,
+		`let lows=filter(kline_1h.Low[0:6], #<NowPrice); len(lows)>0 && mean(map(lows,#*1.001))>0`,
+		`NowPrice in kline_1h.Close[0:3] && (kline_1h.Close[1] ** 2)>0`,
+		`len(filter(kline_1h.Close[1:4], #<0))==0 && SystemStartTime<NowTime`,
+		`count(map(kline_1h.High[0:4], #*0.99), #>NowPrice)>1`,
 		`let p=NowPrice; count(kline_1h.Close[0:5], p*0.98<=#)==count(kline_1h.Close[0:5], #>=p*0.98)`,
 		`all(kline_1h.High[1:1], #>kline_1h.Low[NowTime%2+999]) && none(kline_1h.Low[2:2], #!=NowPrice)`,
 		`any(kline_1h.Low[0:4], # > #*0.99) && one(kline_1h.High[0:1], # > 1)`,
@@ -807,7 +812,7 @@ func TestStandardReplayScenarios(t *testing.T) {
 	}
 	d.DataHash = DatasetDataHash(d)
 	d.DatasetSpecHash = DatasetSpecHash(d)
-	for _, name := range []string{"dynamic", "predicates", "live"} {
+	for _, name := range []string{"dynamic", "predicates", "live", "series", "frequent"} {
 		t.Run(name, func(t *testing.T) {
 			raw, err := os.ReadFile("testdata/standard_1m/" + name + ".json")
 			if err != nil {

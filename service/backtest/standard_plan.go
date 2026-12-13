@@ -251,7 +251,7 @@ func (w *entryWindow) refreshPlan(b *historicalEnvironment, asOf int64) bool {
 			// Completed rows are immutable. Only the newly published
 			// prefix and the forming sample require validation.
 			count := len(price.Close)
-			if p.active && completed >= f.validated && f.validated > 0 {
+			if completed >= f.validated && f.validated > 0 {
 				count = min(count, completed-f.validated+1)
 			}
 			if f.checkRange {

@@ -20,62 +20,61 @@ func summarizeTrades(trades []Trade, equity []EquityPoint, initialEquity float64
 			metrics.ReturnPct = metrics.NetPnL / initialEquity * 100
 		}
 	}
-	metrics.TradeCount = len(trades)
-	wins, lossesAbs, winsPnL, holding := 0, 0.0, 0.0, int64(0)
-	bySide := map[string][]Trade{}
-	for _, trade := range trades {
-		metrics.Fees += trade.Fees
-		metrics.Funding += trade.FundingPnL
-		holding += trade.HoldingMs
-		if trade.NetPnL > 0 {
-			wins++
-			winsPnL += trade.NetPnL
-		} else if trade.NetPnL < 0 {
-			lossesAbs += -trade.NetPnL
+	var total tradeTotals
+	bySide := make(map[string]*tradeTotals)
+	for i := range trades {
+		t := &trades[i]
+		total.add(t)
+		side := bySide[t.Side]
+		if side == nil {
+			side = &tradeTotals{}
+			bySide[t.Side] = side
 		}
-		bySide[trade.Side] = append(bySide[trade.Side], trade)
+		side.add(t)
 	}
-	if len(trades) > 0 {
-		metrics.WinRate = float64(wins) / float64(len(trades))
-		metrics.AverageHoldingMs = holding / int64(len(trades))
-	}
-	if lossesAbs > 0 {
-		metrics.ProfitFactor = winsPnL / lossesAbs
-	} else if winsPnL > 0 {
-		metrics.ProfitFactor = winsPnL
-	}
+	all := total.result("")
+	metrics.TradeCount, metrics.Fees, metrics.Funding = all.TradeCount, all.Fees, all.Funding
+	metrics.WinRate, metrics.AverageHoldingMs, metrics.ProfitFactor = all.WinRate, all.AverageHoldingMs, all.ProfitFactor
 	metrics.Sharpe, metrics.Sortino, metrics.MaxDrawdownPct = risk.sharpe, risk.sortino, risk.drawdown
 	for key, items := range bySide {
-		metrics.BySide = append(metrics.BySide, groupMetrics(key, items))
+		metrics.BySide = append(metrics.BySide, items.result(key))
 	}
 	sort.Slice(metrics.BySide, func(i, j int) bool { return metrics.BySide[i].Key < metrics.BySide[j].Key })
 	return metrics
 }
-func groupMetrics(key string, trades []Trade) GroupMetrics {
-	g := GroupMetrics{Key: key, TradeCount: len(trades)}
-	wins := 0
-	winPnL, lossAbs := 0.0, 0.0
-	holding := int64(0)
-	for _, t := range trades {
-		g.NetPnL += t.NetPnL
-		g.Fees += t.Fees
-		g.Funding += t.FundingPnL
-		holding += t.HoldingMs
-		if t.NetPnL > 0 {
-			wins++
-			winPnL += t.NetPnL
-		} else if t.NetPnL < 0 {
-			lossAbs += -t.NetPnL
-		}
+
+// Accumulate in fill order without copying the full trade history per side.
+type tradeTotals struct {
+	group           GroupMetrics
+	wins            int
+	winPnL, lossAbs float64
+	holding         int64
+}
+
+func (s *tradeTotals) add(t *Trade) {
+	s.group.TradeCount++
+	s.group.NetPnL += t.NetPnL
+	s.group.Fees += t.Fees
+	s.group.Funding += t.FundingPnL
+	s.holding += t.HoldingMs
+	if t.NetPnL > 0 {
+		s.wins++
+		s.winPnL += t.NetPnL
+	} else if t.NetPnL < 0 {
+		s.lossAbs -= t.NetPnL
 	}
-	if len(trades) > 0 {
-		g.WinRate = float64(wins) / float64(len(trades))
-		g.AverageHoldingMs = holding / int64(len(trades))
+}
+func (s *tradeTotals) result(key string) GroupMetrics {
+	g := s.group
+	g.Key = key
+	if g.TradeCount > 0 {
+		g.WinRate = float64(s.wins) / float64(g.TradeCount)
+		g.AverageHoldingMs = s.holding / int64(g.TradeCount)
 	}
-	if lossAbs > 0 {
-		g.ProfitFactor = winPnL / lossAbs
-	} else if winPnL > 0 {
-		g.ProfitFactor = winPnL
+	if s.lossAbs > 0 {
+		g.ProfitFactor = s.winPnL / s.lossAbs
+	} else if s.winPnL > 0 {
+		g.ProfitFactor = s.winPnL
 	}
 	return g
 }

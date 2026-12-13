@@ -210,6 +210,16 @@ func (c *windowCompiler) priceComparison(op string, price, limit windowExpr) win
 }
 
 func (c *windowCompiler) seriesValues(node ast.Node) (func() []float64, bool) {
+	if n, ok := node.(*ast.BuiltinNode); ok {
+		return c.transform(n)
+	}
+	if id, ok := node.(*ast.IdentifierNode); ok {
+		local := c.locals[id.Value]
+		if local.series != nil && local.live {
+			c.liveReads++
+		}
+		return local.series, local.live
+	}
 	if s, ok := node.(*ast.SliceNode); ok {
 		return c.slice(s)
 	}
@@ -228,4 +238,54 @@ func (c *windowCompiler) seriesValues(node ast.Node) (func() []float64, bool) {
 		}
 		return slot.series()
 	}, live
+}
+
+// Each transform owns its scratch space. Evaluate the full input before
+// its consumer, so short-circuiting never hides an invalid mapped read.
+func (c *windowCompiler) transform(n *ast.BuiltinNode) (func() []float64, bool) {
+	if c.pointer != nil || (n.Name != "map" && n.Name != "filter") || len(n.Arguments) != 2 {
+		return nil, false
+	}
+	predicate, ok := n.Arguments[1].(*ast.PredicateNode)
+	if !ok {
+		return nil, false
+	}
+	input, live := c.seriesValues(n.Arguments[0])
+	if input == nil {
+		return nil, false
+	}
+	before := c.liveReads
+	var buf []float64
+	if n.Name == "filter" {
+		match := c.collectionMatcher(predicate.Node)
+		if match == nil {
+			return nil, false
+		}
+		return func() []float64 {
+			values := input()
+			buf = buf[:0]
+			for i, x := range values {
+				if match(x, i == 0) {
+					buf = append(buf, x)
+				}
+			}
+			return buf
+		}, live || c.liveReads != before
+	}
+	var element float64
+	c.pointer = &element
+	mapper := c.compile(predicate.Node)
+	c.pointer = nil
+	if mapper.number == nil {
+		return nil, false
+	}
+	return func() []float64 {
+		values := input()
+		buf = resizeReplay(buf, len(values))
+		for i, x := range values {
+			element = x
+			buf[i] = mapper.number()
+		}
+		return buf
+	}, live || c.liveReads != before
 }

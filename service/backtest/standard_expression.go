@@ -15,6 +15,7 @@ type windowExpr struct {
 	eval      func() any
 	live      bool
 	number    func() float64
+	series    func() []float64
 	cost      int
 	guards    []windowExpr
 	priceTest bool
@@ -36,6 +37,10 @@ const liveMinute uint64 = 1 << 63
 // variable without visiting the original fields again.
 func (c *windowCompiler) cached(e windowExpr, version *uint64) windowExpr {
 	w := c.window
+	if e.series != nil {
+		read := cachedValue(w, version, e.series)
+		return windowExpr{series: read, live: e.live, eval: func() any { return read() }}
+	}
 	if e.number != nil {
 		return floatExpr(cachedValue(w, version, e.number), e.live)
 	}
@@ -154,6 +159,11 @@ func (c *windowCompiler) compileNode(node ast.Node) windowExpr {
 			return windowExpr{eval: func() any { return n.Value }}
 		}
 	case *ast.IdentifierNode:
+		if n.Value == "SystemStartTime" && c.locals[n.Value].eval == nil {
+			if _, shadow := c.window.names[n.Value]; !shadow {
+				return windowExpr{eval: func() any { return c.window.env["SystemStartTime"].(int64) }}
+			}
+		}
 		if c.window.closing {
 			switch n.Value {
 			case "ROI":
@@ -239,6 +249,22 @@ func (c *windowCompiler) compileNode(node ast.Node) windowExpr {
 			return windowExpr{eval: func() any { return !v.eval().(bool) }, live: v.live}
 		}
 	case *ast.BinaryNode:
+		if n.Operator == "in" {
+			left := c.compile(n.Left)
+			right, live := c.seriesValues(n.Right)
+			if left.eval == nil || right == nil {
+				return windowExpr{}
+			}
+			return windowExpr{live: left.live || live, eval: func() any {
+				needle := left.eval()
+				for _, v := range right() {
+					if rt.Equal(v, needle) {
+						return true
+					}
+				}
+				return false
+			}}
+		}
 		if timed := c.clockGuard(n); timed.eval != nil {
 			return timed
 		}
@@ -248,6 +274,9 @@ func (c *windowCompiler) compileNode(node ast.Node) windowExpr {
 		a, b := c.compile(n.Left), c.compile(n.Right)
 		if a.eval == nil || b.eval == nil {
 			break
+		}
+		if n.Operator == "**" || n.Operator == "^" {
+			return floatExpr(func() float64 { return rt.Exponent(a.eval(), b.eval()) }, a.live || b.live)
 		}
 		if n.Operator == "%" {
 			divisor, ok := n.Right.(*ast.IntegerNode)
@@ -333,9 +362,30 @@ func (c *windowCompiler) call(n *ast.BuiltinNode) windowExpr {
 		return windowExpr{}
 	}
 	switch n.Name {
+	case "map", "filter":
+		values, live := c.transform(n)
+		if values == nil {
+			return windowExpr{}
+		}
+		return windowExpr{series: values, live: live, eval: func() any { return values() }}
+	case "first", "last":
+		values, live := c.seriesValues(args[0])
+		if values == nil || len(args) != 1 {
+			return windowExpr{}
+		}
+		return windowExpr{live: live, eval: func() any {
+			row := values()
+			if len(row) == 0 {
+				return nil
+			}
+			if n.Name == "first" {
+				return row[0]
+			}
+			return row[len(row)-1]
+		}}
 	case "len":
-		if s, ok := args[0].(*ast.SliceNode); ok && len(args) == 1 {
-			values, live := c.slice(s)
+		if _, member := args[0].(*ast.MemberNode); !member && len(args) == 1 {
+			values, live := c.seriesValues(args[0])
 			if values == nil {
 				return windowExpr{}
 			}

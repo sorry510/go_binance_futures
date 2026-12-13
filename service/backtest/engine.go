@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"sort"
+	"strconv"
 	"time"
 
 	strategyservice "go_binance_futures/service/strategy"
@@ -102,15 +104,36 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 	} else {
 		result.Equity = make([]EquityPoint, len(bars))
 	}
+	precision := utils.GetPow(config.QuantityStepSize)
 	var position *Position
 	var pending *PendingAction
+	var scalar *scalarReplay
 	fundingIndex := 0
 	eventSeq := 0
+	var audit replayAudit
+	var stream *auditStream
 	compiled := map[int]*vm.Program{}
 	addEvent := func(at int64, typ, action, side string, price, qty float64, data any) {
 		eventSeq++
-		raw, _ := json.Marshal(data)
-		result.Events = append(result.Events, AuditEvent{Sequence: eventSeq, EventTime: at, Type: typ, Action: action, Side: side, Price: price, Quantity: qty, Data: raw})
+		e := AuditEvent{Sequence: eventSeq, EventTime: at, Type: typ, Action: action, Side: side, Price: price, Quantity: qty}
+		if stream != nil {
+			stream.add(e, data)
+			return
+		}
+		if machines == nil {
+			switch v := data.(type) {
+			case openSignal:
+				data = map[string]any{"strategy_name": v.Name, "market_condition": v.Condition}
+			case closeSignal:
+				data = map[string]any{"strategy_name": v.Name, "roi": v.ROI, "gate_reason": v.Reason}
+			case closedPnL:
+				data = map[string]any{"net_pnl": float64(v)}
+			}
+			e.Data, _ = json.Marshal(data)
+		} else {
+			e.Data = audit.encode(data)
+		}
+		result.Events = append(result.Events, e)
 	}
 	advanceFunding := func(until int64, fallbackMark float64) {
 		for fundingIndex < len(dataset.Funding) && dataset.Funding[fundingIndex].FundingTime <= until {
@@ -152,7 +175,13 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 					if config.PositionMode == PositionModeFixedMargin {
 						// Reuse live's StepSize-based precision rather than changing
 						// historical fill prices or the slippage model.
-						qty = utils.GetTradePrecision(qty, config.QuantityStepSize)
+						if machines != nil && precision >= 0 && precision <= 18 {
+							// FormatFloat uses the same decimal rounding as the live %f path.
+							var buf [48]byte
+							qty, _ = strconv.ParseFloat(string(strconv.AppendFloat(buf[:0], qty, 'f', precision, 64)), 64)
+						} else {
+							qty = utils.GetTradePrecision(qty, config.QuantityStepSize)
+						}
 						notional = qty * fill
 					}
 					fee := notional * config.FeeRate
@@ -177,10 +206,21 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 				}
 				var trade Trade
 				trade, cash = closePosition(*position, dataset.Symbol, bar.OpenTime, bar.Open, reason, action, config, cash, len(result.Trades)+1)
+				if machines != nil && len(result.Trades) == 512 {
+					// Reserve once from observed turnover, bounded for short bursts.
+					estimate := int(min(int64(65536), 576*int64(len(bars))/int64(index+1)))
+					result.Trades = slices.Grow(result.Trades, estimate-len(result.Trades))
+					if writer != nil && estimate >= 2048 && runtime.GOMAXPROCS(0) >= 3 {
+						stream = newAuditStream(result.Events, estimate*8)
+						defer stream.close()
+					} else {
+						result.Events = slices.Grow(result.Events, max(0, estimate*8-len(result.Events)))
+					}
+				}
 				result.Trades = append(result.Trades, trade)
 				addEvent(bar.OpenTime, "order", "close", trade.Side, trade.ExitPrice, trade.Quantity, action)
 				addEvent(bar.OpenTime, "fill", "close", trade.Side, trade.ExitPrice, trade.Quantity, nil)
-				addEvent(bar.OpenTime, "position", "closed", trade.Side, trade.ExitPrice, trade.Quantity, map[string]any{"net_pnl": trade.NetPnL})
+				addEvent(bar.OpenTime, "position", "closed", trade.Side, trade.ExitPrice, trade.Quantity, closedPnL(trade.NetPnL))
 				position = nil
 			}
 		}
@@ -211,6 +251,10 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 		// InitParseEnv: [0] is the currently forming interval reconstructed only from
 		// 1m data observed through this minute, while [1] is the latest completed bar.
 		ready := warmupAvailable && bar.CloseTime >= warmupReadyAt
+		if scalar != nil && !scalar.advance(bar) {
+			scalar.invalidate(environment)
+			scalar = nil
+		}
 		if w := environment.entry; ready && w != nil && position == nil && pending == nil && w.skipUntil != 0 {
 			// Only flat, continuous minutes can share an equity value.
 			// The next event resumes normal processing at the exact boundary.
@@ -222,6 +266,10 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 				}
 				if err := ctx.Err(); err != nil {
 					return Result{}, err
+				}
+				if scalar != nil && index > start && !scalar.advance(m) {
+					scalar.invalidate(environment)
+					scalar = nil
 				}
 				if writer == nil {
 					point := &result.Equity[index]
@@ -239,7 +287,7 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 					writer.record(index, cash, nil)
 				}
 				advanceFunding(bars[index-1].CloseTime, bars[index-1].Close)
-				if index < len(bars) {
+				if scalar == nil && index < len(bars) && environment.minuteCloseOverlays != nil {
 					environment.catchUpOverlays(bars[start:index], bars[index])
 				}
 				index--
@@ -247,11 +295,28 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 			}
 		}
 		if ready && machines != nil && position != nil && environment.skipExit(position, bar.Close, bar.CloseTime, config) {
-			if err := environment.advanceClosedGate(*bar); err != nil {
-				return Result{}, err
+			if scalar == nil {
+				if err := environment.advanceClosedGate(*bar); err != nil {
+					return Result{}, err
+				}
 			}
 		} else if ready {
-			env, condition, envErr := environment.BuildMinuteClose(bar.CloseTime, *bar, position, cash, config)
+			var env map[string]any
+			var condition int
+			var envErr error
+			if scalar != nil {
+				if position != nil {
+					env = scalar.exit.scalarExit(position, *bar, config.Leverage)
+				} else if scalar.enter(bar) {
+					env = scalar.entry.env
+				} else {
+					scalar.invalidate(environment)
+					scalar = nil
+				}
+			}
+			if scalar == nil {
+				env, condition, envErr = environment.BuildMinuteClose(bar.CloseTime, *bar, position, cash, config)
+			}
 			if envErr == nil {
 				if position != nil {
 					roi, _ := env["ROI"].(float64)
@@ -262,8 +327,8 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 							return Result{}, evalErr
 						}
 						if ok {
-							pending = &PendingAction{Action: "close", Side: position.Side, StrategyName: rule.Name, StrategyType: rule.Type, StrategyHash: strategyservice.RuleHash(rule.Code), ExitReason: gateReason, SignalTime: bar.CloseTime, MarketCondition: condition}
-							addEvent(bar.CloseTime, "signal", rule.Type, position.Side, bar.Close, position.Quantity, map[string]any{"strategy_name": rule.Name, "roi": roi, "gate_reason": gateReason})
+							pending = &PendingAction{Action: "close", Side: position.Side, StrategyName: rule.Name, StrategyType: rule.Type, StrategyHash: audit.hash(rule.Code), ExitReason: gateReason, SignalTime: bar.CloseTime, MarketCondition: condition}
+							addEvent(bar.CloseTime, "signal", rule.Type, position.Side, bar.Close, position.Quantity, closeSignal{rule.Name, roi, gateReason})
 						}
 					}
 				}
@@ -281,12 +346,15 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 						environment.entry.cacheNegative()
 					}
 					if ok {
+						if scalar == nil && environment.entry != nil && len(environment.entry.fields) == 0 && len(result.Trades) > 0 {
+							scalar = environment.scalarReplay()
+						}
 						side := "LONG"
 						if rule.Type == "short" {
 							side = "SHORT"
 						}
-						pending = &PendingAction{Action: "open", Side: side, StrategyName: rule.Name, StrategyType: rule.Type, StrategyHash: strategyservice.RuleHash(rule.Code), SignalTime: bar.CloseTime, MarketCondition: condition}
-						addEvent(bar.CloseTime, "signal", rule.Type, side, bar.Close, 0, map[string]any{"strategy_name": rule.Name, "market_condition": condition})
+						pending = &PendingAction{Action: "open", Side: side, StrategyName: rule.Name, StrategyType: rule.Type, StrategyHash: audit.hash(rule.Code), SignalTime: bar.CloseTime, MarketCondition: condition}
+						addEvent(bar.CloseTime, "signal", rule.Type, side, bar.Close, 0, openSignal{rule.Name, condition})
 					}
 				}
 			} else if !errors.Is(envErr, ErrInsufficientHistoricalBars) {
@@ -328,7 +396,7 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 			result.Trades = append(result.Trades, trade)
 			addEvent(bar.CloseTime, "order", "close", trade.Side, trade.ExitPrice, trade.Quantity, action)
 			addEvent(bar.CloseTime, "fill", "close", trade.Side, trade.ExitPrice, trade.Quantity, nil)
-			addEvent(bar.CloseTime, "position", "closed", trade.Side, trade.ExitPrice, trade.Quantity, map[string]any{"net_pnl": trade.NetPnL})
+			addEvent(bar.CloseTime, "position", "closed", trade.Side, trade.ExitPrice, trade.Quantity, closedPnL(trade.NetPnL))
 			position = nil
 			last := &result.Equity[len(result.Equity)-1]
 			last.Cash = cash
@@ -345,6 +413,9 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 		if progress != nil {
 			progress(index+1, len(bars))
 		}
+	}
+	if stream != nil {
+		result.Events = stream.close()
 	}
 	interval, _ := intervalDuration(dataset.ExecutionInterval, timeForMillis(dataset.StartTime))
 	if writer != nil {

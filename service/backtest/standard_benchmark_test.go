@@ -41,8 +41,18 @@ func TestStandardReplayTiming(t *testing.T) {
 		t.Fatal("dataset hash mismatch")
 	}
 	cfg := RunConfig{InitialEquity: 1000, PositionMode: PositionModeFixedMargin, FixedMarginUSDT: 20, QuantityStepSize: "0.001", PositionSizePct: 1, Leverage: 4, FeeRate: 0.0005, SlippageBps: 5, TakeProfitPct: 8}
+	// The turnover stress profile keeps collateral available throughout
+	// the replay and uses tighter gates. Apply it identically to both builds.
+	stress := os.Getenv("BT_TURNOVER") == "1"
+	if stress {
+		cfg.InitialEquity = 100000
+		cfg.TakeProfitPct = 0.05
+	}
 	for _, stop := range []float64{6, 5} {
 		cfg.StopLossPct = stop
+		if stress {
+			cfg.StopLossPct = stop / 100
+		}
 		start := time.Now()
 		r, err := (Engine{}).Run(context.Background(), d, s, cfg)
 		elapsed := time.Since(start)
@@ -61,6 +71,6 @@ func TestStandardReplayTiming(t *testing.T) {
 		if err = enc.Encode(r); err != nil {
 			t.Fatal(err)
 		}
-		t.Logf("sample %s %s %s %.0f %d %d %d %x", file, s.Version, d.DataHash, stop, elapsed.Milliseconds(), n, len(r.Trades), h.Sum(nil))
+		t.Logf("sample %s %s %s %g %d %d %d %x", file, s.Version, d.DataHash, cfg.StopLossPct, elapsed.Milliseconds(), n, len(r.Trades), h.Sum(nil))
 	}
 }

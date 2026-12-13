@@ -270,6 +270,11 @@ func (b *historicalEnvironment) advanceClosedGate(bar Bar) error {
 	b.entry.env = nil
 	seed := !b.canSkipIndicators(bar.CloseTime)
 	if !seed && !b.entry.ticker && bar.Interval == "1m" {
+		// Keep a one-minute holding period contiguous. Longer positions
+		// still bypass the intermediate candles while the gate is closed.
+		if b.minuteCloseLastOpenTime+60000 == bar.OpenTime && b.minuteCloseCurrentAsOf == bar.OpenTime-1 {
+			return b.advanceMinute(bar, bar.CloseTime)
+		}
 		return nil
 	}
 	if !seed {
