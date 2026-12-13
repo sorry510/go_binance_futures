@@ -202,6 +202,9 @@ func inspectIndicatorNode(node ast.Node, names map[string]struct{}, result map[s
 		return
 	}
 	if name, from, ok := indicatorSliceAccess(node, names); ok {
+		slice := node.(*ast.SliceNode)
+		inspectIndicatorNode(slice.From, names, result)
+		inspectIndicatorNode(slice.To, names, result)
 		if from < 1 {
 			result[name] = false
 		}
@@ -348,7 +351,19 @@ func (builder *historicalEnvironment) cachedKlinePriceSeries(interval string, as
 		completed := 0
 		if builder.entry != nil || builder.replayBuffers != nil {
 			rows := builder.dataset.Bars[key]
-			completed = sort.Search(len(rows), func(i int) bool { return rows[i].CloseTime > asOf })
+			// The normal replay advances by one or a few rows. Bound the
+			// sequential probe so large jumps still use binary search.
+			completed = entry.completed
+			if completed > len(rows) || (completed > 0 && rows[completed-1].CloseTime > asOf) {
+				completed = 0
+			}
+			stop := min(completed+8, len(rows))
+			for completed < stop && rows[completed].CloseTime <= asOf {
+				completed++
+			}
+			if completed < len(rows) && rows[completed].CloseTime <= asOf {
+				completed += sort.Search(len(rows)-completed, func(i int) bool { return rows[completed+i].CloseTime > asOf })
+			}
 			if completed > 0 && rows[completed-1].OpenTime == windowStart {
 				completed--
 			}
@@ -358,7 +373,7 @@ func (builder *historicalEnvironment) cachedKlinePriceSeries(interval string, as
 				entry.value = p
 				for j := 1; j <= delta; j++ {
 					row := rows[completed-j]
-					setReplayPrice(p, j, row, klineQPSDurationSeconds(row))
+					setReplayPrice(p, j, row, builder.cachedKlineQPSDurationSeconds(row))
 				}
 				setReplayPrice(p, 0, overlay, builder.cachedKlineQPSDurationSeconds(overlay))
 				entry.completed = completed
@@ -477,26 +492,7 @@ func (builder *historicalEnvironment) runIndicatorTasks(tasks []indicatorTask) [
 				results[i].value, results[i].err = builder.replayIndicator(tasks[i])
 				continue
 			}
-			switch {
-			case tasks[i].group == "ema" && tasks[i].windowStart > 0:
-				results[i].value, results[i].err = builder.calculateCurrentEMAValue(tasks[i])
-			case tasks[i].group == "rsi" && tasks[i].windowStart > 0:
-				results[i].value, results[i].err = builder.calculateCurrentRSIValue(tasks[i])
-			case tasks[i].group == "adx" && tasks[i].windowStart > 0:
-				results[i].value, results[i].err = builder.calculateCurrentADXValue(tasks[i])
-			case tasks[i].group == "roc" && tasks[i].windowStart > 0:
-				results[i].value, results[i].err = builder.calculateCurrentROCValue(tasks[i])
-			case tasks[i].group == "boll" && tasks[i].windowStart > 0:
-				results[i].value, results[i].err = builder.calculateCurrentBOLLValue(tasks[i])
-			case tasks[i].group == "donchian" && tasks[i].windowStart > 0:
-				results[i].value, results[i].err = builder.calculateCurrentDonchianValue(tasks[i])
-			case tasks[i].group == "kc" && tasks[i].windowStart > 0:
-				results[i].value, results[i].err = builder.calculateCurrentKCValue(tasks[i])
-			case tasks[i].group == "supertrend" && tasks[i].windowStart > 0:
-				results[i].value, results[i].err = builder.calculateCurrentSupertrendValue(tasks[i])
-			default:
-				results[i].value, results[i].err = builder.replayIndicator(tasks[i])
-			}
+			results[i].value, results[i].err = builder.currentIndicator(tasks[i])
 			continue
 		}
 		parallel = append(parallel, i)
@@ -839,7 +835,12 @@ func (builder *historicalEnvironment) calculateCurrentRSIValue(task indicatorTas
 		if !ok || len(config.Data) < 2 {
 			return value, nil
 		}
-		avgGain, avgLoss, err := completedRSIState(p.Close[1:], item.Period)
+		var avgGain, avgLoss float64
+		if buf := builder.replayBuffers[item.Name]; buf != nil && buf.seeded {
+			avgGain, avgLoss = buf.seed[0], buf.seed[1]
+		} else {
+			avgGain, avgLoss, err = completedRSIState(p.Close[1:], item.Period)
+		}
 		if err != nil {
 			return value, nil // full calculation succeeded; keep the legacy result if state caching is unavailable
 		}
@@ -935,7 +936,12 @@ func (builder *historicalEnvironment) calculateCurrentADXValue(task indicatorTas
 		if !ok || len(config.ADX) < 2 || len(config.PlusDI) < 2 || len(config.MinusDI) < 2 {
 			return value, nil
 		}
-		smoothedTR, smoothedPlusDM, smoothedMinusDM, err := completedADXDirectionalState(p.High[1:], p.Low[1:], p.Close[1:], item.Period)
+		var smoothedTR, smoothedPlusDM, smoothedMinusDM float64
+		if buf := builder.replayBuffers[item.Name]; buf != nil && buf.seeded {
+			smoothedTR, smoothedPlusDM, smoothedMinusDM = buf.seed[0], buf.seed[1], buf.seed[2]
+		} else {
+			smoothedTR, smoothedPlusDM, smoothedMinusDM, err = completedADXDirectionalState(p.High[1:], p.Low[1:], p.Close[1:], item.Period)
+		}
 		if err != nil {
 			return value, nil // preserve the legacy value if state caching is unavailable
 		}
@@ -1093,4 +1099,76 @@ func calculateIndicatorValue(task indicatorTask) (interface{}, error) {
 	default:
 		return nil, fmt.Errorf("unsupported indicator group %q", task.group)
 	}
+}
+
+func (builder *historicalEnvironment) currentIndicator(t indicatorTask) (any, error) {
+	if t.windowStart > 0 {
+		switch t.group {
+		case "ema":
+			return builder.calculateCurrentEMAValue(t)
+		case "rsi":
+			return builder.calculateCurrentRSIValue(t)
+		case "adx":
+			return builder.calculateCurrentADXValue(t)
+		case "roc":
+			return builder.calculateCurrentROCValue(t)
+		case "boll":
+			return builder.calculateCurrentBOLLValue(t)
+		case "donchian":
+			return builder.calculateCurrentDonchianValue(t)
+		case "kc":
+			return builder.calculateCurrentKCValue(t)
+		case "supertrend":
+			return builder.calculateCurrentSupertrendValue(t)
+
+		}
+	}
+	return builder.replayIndicator(t)
+}
+
+// Bind a minute kernel to the seed of this exact rolling window.
+func (b *historicalEnvironment) currentUpdate(t indicatorTask, value any) func(line.KLinePrice) {
+	name, start := t.item.Name, t.windowStart
+	switch t.group {
+	case "ema":
+		if e := b.currentEMACache[name]; e.windowStart == start && start > 0 {
+			return e.update
+		}
+	case "rsi":
+		if e := b.currentRSICache[name]; e.windowStart == start && start > 0 {
+			return e.update
+		}
+	case "adx":
+		if e := b.currentADXCache[name]; e.windowStart == start && start > 0 {
+			return e.update
+		}
+	case "roc":
+		if e := b.currentROCCache[name]; e.windowStart == start && start > 0 {
+			return e.update
+		}
+	case "boll":
+		if e := b.currentBOLLCache[name]; e.windowStart == start && start > 0 {
+			return e.update
+		}
+	case "donchian":
+		if e := b.currentDonchianCache[name]; e.windowStart == start && start > 0 {
+			return e.update
+		}
+	case "kc":
+		if e := b.currentKCCache[name]; e.windowStart == start && start > 0 {
+			return e.update
+		}
+	case "supertrend":
+		if e := b.currentSupertrendCache[name]; e.windowStart == start && start > 0 {
+			return e.update
+		}
+
+	case "atr":
+		data, ok := value.(line.ConfigData)
+		if ok && len(data.Data) > 1 && t.item.Period > 0 {
+			k := float64(t.item.Period)
+			return func(p line.KLinePrice) { data.Data[0] = (data.Data[1]*(k-1) + trueRangeAt(&p, 0)) / k }
+		}
+	}
+	return nil
 }

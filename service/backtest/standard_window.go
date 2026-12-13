@@ -24,9 +24,11 @@ type entryWindow struct {
 	keys                           []string
 	starts                         []int64
 	env                            map[string]any
+	scalarEnv                      map[string]any
 	prices                         []line.KLinePrice
 	generation, epoch              uint64
 	programs                       map[int]*windowProgram
+	exits                          [2][]*windowProgram
 	fields                         map[seriesField]*seriesBinding
 	clock, forming, funding, price bool
 	now, nextFunding               int64
@@ -35,8 +37,11 @@ type entryWindow struct {
 	readLive                       bool
 	sources                        map[string]uint64
 	observed, required             uint64
+	aggregate                      uint64
 	expires                        []int64
 	end, skipUntil, timer          int64
+	priceWatch                     priceWatch
+	rebuild                        bool
 }
 
 type seriesField struct{ name, field string }
@@ -45,6 +50,8 @@ type seriesBinding struct {
 	index    []int
 	values   []float64
 	required int
+	full     bool
+	current  bool
 	source   uint64
 }
 
@@ -71,10 +78,8 @@ func newRuleWindow(b *historicalEnvironment, rules []Rule, closing bool) *entryW
 			if !b.indicatorCacheable[item.Name] {
 				// These incremental paths retain the completed tail during the window.
 				switch g.name {
-				case "ema", "rsi", "adx", "boll", "kc", "donchian", "roc", "supertrend":
-					if closing {
-						w.currentTasks = append(w.currentTasks, indicatorTask{group: g.name, item: item})
-					}
+				case "atr", "ema", "rsi", "adx", "boll", "kc", "donchian", "roc", "supertrend":
+					w.currentTasks = append(w.currentTasks, indicatorTask{group: g.name, item: item})
 				default:
 					return nil
 				}
@@ -93,6 +98,11 @@ func newRuleWindow(b *historicalEnvironment, rules []Rule, closing bool) *entryW
 				w.keys = append(w.keys, BarSeriesKey(b.dataset.Symbol, item.KlineInterval))
 			}
 			w.sources[item.Name] = w.sources[name]
+			// A live indicator or a seeded volume series may need every
+			// minute of the forming candle, even before the exit gate opens.
+			if !b.indicatorCacheable[item.Name] || g.name == "mfi" {
+				w.aggregate |= w.sources[name]
+			}
 			// Only cross an unobserved boundary for indicators whose validity
 			// cannot depend on the forming price or volume.
 			switch g.name {
@@ -125,16 +135,40 @@ func newRuleWindow(b *historicalEnvironment, rules []Rule, closing bool) *entryW
 		}
 		c := windowCompiler{window: w, locals: map[string]windowExpr{}}
 		root := c.compile(tree.Node)
+		if c.dynamic > 0 && !closing {
+			// Preserve source-order checks for potentially invalid indices.
+			c = windowCompiler{window: w, locals: map[string]windowExpr{}, ordered: true}
+			root = c.compile(tree.Node)
+		}
 		if root.eval == nil {
 			return nil
 		}
-		w.programs[i] = &windowProgram{root: c.memo(root)}
+		program := &windowProgram{root: c.memo(root)}
+		w.programs[i] = program
+		if closing {
+			program.gate = exitBounds(tree.Node, make(map[string]roiBounds))
+			side := 0
+			if r.Type == "close_short" {
+				side = 1
+			}
+			w.exits[side] = append(w.exits[side], program)
+		}
 	}
+	tasks := w.currentTasks[:0]
+	for _, task := range w.currentTasks {
+		for key, slot := range w.fields {
+			if key.name == task.item.Name && slot.current {
+				tasks = append(tasks, task)
+				break
+			}
+		}
+	}
+	w.currentTasks = tasks
 	return w
 }
 
 func (w *entryWindow) current(b *historicalEnvironment, price float64) map[string]any {
-	if w.env == nil {
+	if w.env == nil || w.rebuild {
 		return nil
 	}
 	if b.minuteCloseCurrentAsOf <= w.now {
@@ -147,6 +181,9 @@ func (w *entryWindow) current(b *historicalEnvironment, price float64) map[strin
 		return nil
 	}
 	for i, key := range w.keys {
+		if w.plan != nil && w.plan.active && w.plan.frames[i].unused {
+			continue
+		}
 		bar := b.minuteCloseOverlays[key]
 		if bar.OpenTime != w.starts[i] {
 			return nil
@@ -156,6 +193,9 @@ func (w *entryWindow) current(b *historicalEnvironment, price float64) map[strin
 		if w.forming || len(w.currentTasks) > 0 {
 			setReplayPrice(p, 0, bar, b.cachedKlineQPSDurationSeconds(bar))
 		}
+	}
+	for _, update := range w.updates {
+		update()
 	}
 	if w.price {
 		w.env["NowPrice"] = price
@@ -169,10 +209,12 @@ func (w *entryWindow) current(b *historicalEnvironment, price float64) map[strin
 func (w *entryWindow) remember(b *historicalEnvironment, env map[string]any) {
 	if w.plan != nil {
 		w.plan.active = false
+		w.plan.env = nil
 	}
 	for _, slot := range w.fields {
 		slot.pending = nil
 	}
+	w.rebuild = false
 	w.epoch++
 	w.generation++
 	w.minute++
@@ -197,7 +239,7 @@ func (w *entryWindow) remember(b *historicalEnvironment, env map[string]any) {
 		}
 		w.prices = append(w.prices, p)
 	}
-	if w.closing && !w.bindUpdates(b) {
+	if !w.bindUpdates(b, env) {
 		return
 	}
 	if w.funding {
@@ -223,7 +265,10 @@ func (w *entryWindow) remember(b *historicalEnvironment, env map[string]any) {
 		}
 	}
 	w.env = env
-	if !w.closing && w.plan == nil {
+	if w.closing && len(w.fields) == 0 && !w.ticker && len(w.programs) > 0 {
+		w.scalarEnv = env
+	}
+	if w.plan == nil {
 		w.plan = w.compilePlan(b)
 	}
 }
@@ -238,6 +283,7 @@ func (w *entryWindow) setFundingExpiry(b *historicalEnvironment) {
 }
 
 type windowProgram struct {
+	gate              roiBounds
 	machine           vm.VM
 	root              windowExpr
 	checked, disabled bool
@@ -317,83 +363,41 @@ func (w *entryWindow) deadline(inputs uint64) int64 {
 	return until
 }
 
-// Reuse the checked exit environment only for the same position and
-// interval. Live indicator kernels update the bound slices in place.
+// Reuse exit bindings only for the same position. Completed indicators
+// can refresh lazily at a boundary. Live kernels need a fresh seed there.
 func (w *entryWindow) currentExit(b *historicalEnvironment, pos *Position, price float64, leverage int) map[string]any {
 	if w.position != pos || w.env == nil {
 		return nil
 	}
-	env := w.current(b, price)
-	if env == nil {
+	if b.minuteCloseCurrentAsOf <= w.now {
 		return nil
 	}
-	for _, update := range w.updates {
-		update()
+	env := w.current(b, price)
+	if env == nil {
+		if !w.refreshPlan(b, b.minuteCloseCurrentAsOf) {
+			return nil
+		}
+		env = w.env
 	}
+
 	env["ROI"] = grossROI(pos, price, leverage)
 	return env
 }
 
-// Retain the validated rolling state until the next boundary. Each kernel
-// writes only index zero of the same slices already bound to the exit VM.
-func (w *entryWindow) bindUpdates(b *historicalEnvironment) bool {
+// Before the lazy plan activates, the original VM and bound expressions
+// share the same output slices. Update those slices directly.
+func (w *entryWindow) bindUpdates(b *historicalEnvironment, env map[string]any) bool {
 	w.updates = w.updates[:0]
 	for _, task := range w.currentTasks {
 		name := task.item.Name
 		frame := bits.TrailingZeros64(w.sources[name])
-		price, start := w.prices[frame], w.starts[frame]
-		switch task.group {
-		case "ema":
-			e := b.currentEMACache[name]
-			if e.windowStart != start {
-				return false
-			}
-			w.updates = append(w.updates, func() { e.update(price) })
-		case "rsi":
-			e := b.currentRSICache[name]
-			if e.windowStart != start {
-				return false
-			}
-			w.updates = append(w.updates, func() { e.update(price) })
-		case "adx":
-			e := b.currentADXCache[name]
-			if e.windowStart != start {
-				return false
-			}
-			w.updates = append(w.updates, func() { e.update(price) })
-		case "boll":
-			e := b.currentBOLLCache[name]
-			if e.windowStart != start {
-				return false
-			}
-			w.updates = append(w.updates, func() { e.update(price) })
-		case "donchian":
-			e := b.currentDonchianCache[name]
-			if e.windowStart != start {
-				return false
-			}
-			w.updates = append(w.updates, func() { e.update(price) })
-		case "kc":
-			e := b.currentKCCache[name]
-			if e.windowStart != start {
-				return false
-			}
-			w.updates = append(w.updates, func() { e.update(price) })
-		case "supertrend":
-			e := b.currentSupertrendCache[name]
-			if e.windowStart != start {
-				return false
-			}
-			w.updates = append(w.updates, func() { e.update(price) })
-		case "roc":
-			e := b.currentROCCache[name]
-			if e.windowStart != start {
-				return false
-			}
-			w.updates = append(w.updates, func() { e.update(price) })
-		default:
+		task.windowStart = w.starts[frame]
+		update := b.currentUpdate(task, env[name])
+		if update == nil {
 			return false
 		}
+		price := w.prices[frame]
+		w.updates = append(w.updates, func() { update(price) })
 	}
 	return true
 }

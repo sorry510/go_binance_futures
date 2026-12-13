@@ -12,6 +12,9 @@ import (
 type replayBuffer struct {
 	data, plus, minus []float64
 	completed         int
+	// Wilder state immediately before the forming sample.
+	seed   [3]float64
+	seeded bool
 }
 
 func resizeReplay(v []float64, n int) []float64 {
@@ -31,6 +34,7 @@ func trueRangeAt(p *line.KLinePrice, i int) float64 {
 }
 
 func (r *replayBuffer) calculate(t indicatorTask) (any, error) {
+	r.seeded = false
 	p, n, k := t.price, len(t.price.Close), t.item.Period
 	if k < 1 || k >= n || len(p.High) != n || len(p.Low) != n {
 		return calculateIndicatorValue(t)
@@ -196,6 +200,10 @@ func (r *replayBuffer) calculate(t indicatorTask) (any, error) {
 				g = (g*float64(k-1) + up) / period
 				l = (l*float64(k-1) + down) / period
 			}
+			if i == 1 {
+				r.seed = [3]float64{g, l}
+				r.seeded = true
+			}
 			r.data[i] = rsiValue(g, l)
 		}
 		out.Data = r.data
@@ -257,6 +265,10 @@ func (r *replayBuffer) adx(p line.KLinePrice, interval string, k int) line.ADXCo
 			adx /= period
 		} else {
 			adx = (adx*float64(k-1) + dx) / period
+		}
+		if i == 1 {
+			r.seed = [3]float64{tr, pos, neg}
+			r.seeded = true
 		}
 		r.data[i], r.plus[i], r.minus[i] = adx, a, b
 	}

@@ -29,6 +29,9 @@ type historicalEnvironment struct {
 	minuteCloseLastOpenTime  int64
 	minuteCloseCurrentBar    Bar
 	minuteCloseCurrentAsOf   int64
+	mfiCheckedAt, mfiExpires int64
+	seedOverlays             map[string]Bar
+	ticks                    replayTicks
 	marketConditionIndex     int
 	marketConditionAsOf      int64
 	marketConditionReady     bool
@@ -172,6 +175,17 @@ func (builder *historicalEnvironment) BuildIntrabar(asOf int64, partialMinute Ba
 // minute (or a discontinuity) rebuilds overlays from observed 1m data; subsequent
 // minutes update the forming higher-interval bars incrementally.
 func (builder *historicalEnvironment) BuildMinuteClose(asOf int64, minute Bar, position *Position, cash float64, config RunConfig) (map[string]interface{}, int, error) {
+	if position != nil && builder.entry != nil && builder.exit != nil && builder.exit.scalarEnv != nil &&
+		minute.CloseTime == asOf && builder.exit.scalarReady(position.Side) {
+		if err := builder.advanceClosedGate(minute); err != nil {
+			return nil, 0, err
+		}
+		return builder.exit.scalarExit(position, minute, config.Leverage), 0, nil
+	}
+	if position == nil && builder.ticks.advance(builder, &minute, asOf) {
+		return builder.entry.env, 0, nil
+	}
+	builder.ticks.flush(builder)
 	if err := builder.advanceMinute(minute, asOf); err != nil {
 		return nil, 0, err
 	}
@@ -182,17 +196,23 @@ func (builder *historicalEnvironment) BuildMinuteClose(asOf int64, minute Bar, p
 		builder.minuteCloseCurrentAsOf = asOf
 
 		if builder.exit != nil && position != nil {
+			if builder.entry != nil {
+				builder.entry.env = nil
+			}
 			if env := builder.exit.currentExit(builder, position, minute.Close, config.Leverage); env != nil {
 				builder.overlays = previous
 				return env, 0, nil
 			}
 		}
 		if builder.entry != nil && position == nil {
+			if builder.exit != nil {
+				builder.exit.env = nil
+			}
 			if env := builder.entry.current(builder, minute.Close); env != nil {
 				builder.overlays = previous
 				return env, 0, nil
 			}
-			if builder.entry.refreshPlan(builder, asOf) {
+			if builder.entry.resumePlan(builder, asOf) || builder.entry.refreshPlan(builder, asOf) {
 				builder.overlays = previous
 				return builder.entry.env, 0, nil
 			}
@@ -222,21 +242,28 @@ func (builder *historicalEnvironment) BuildMinuteClose(asOf int64, minute Bar, p
 // MFI uses a sliding sum seeded by the forming bar. Preserve the first
 // calculation in every window for cached MFI series, even with a closed gate.
 func (b *historicalEnvironment) canSkipIndicators(asOf int64) bool {
+	if asOf >= b.mfiCheckedAt && asOf < b.mfiExpires {
+		return true
+	}
+	expiry := int64(math.MaxInt64)
 	for _, item := range b.technology.MFI {
-		if !item.Enable || !b.indicatorCacheable[item.Name] {
+		if !item.Enable || !b.indicatorCacheable[item.Name] || b.unreadMFI(item.Name) {
 			continue
 		}
 		start, err := b.cachedIntervalWindowStart(item.KlineInterval, asOf)
 		if cached, ok := b.indicatorCache[item.Name]; err != nil || !ok || cached.windowStart != start {
 			return false
 		}
+		expiry = min(expiry, start+b.intervalMillis[item.KlineInterval])
 	}
+	b.mfiCheckedAt, b.mfiExpires = asOf, expiry
 	return true
 }
 
 // While the gate is closed no expression can run. Only ticker tracking
 // and the first MFI sample of a window may require minute state.
 func (b *historicalEnvironment) advanceClosedGate(bar Bar) error {
+	b.ticks.flush(b)
 	if b.entry == nil {
 		return b.advanceMinute(bar, bar.CloseTime)
 	}
@@ -245,17 +272,21 @@ func (b *historicalEnvironment) advanceClosedGate(bar Bar) error {
 	if !seed && !b.entry.ticker && bar.Interval == "1m" {
 		return nil
 	}
-	if err := b.advanceMinute(bar, bar.CloseTime); err != nil {
-		return err
-	}
 	if !seed {
-		return nil
+		return b.advanceMinute(bar, bar.CloseTime)
 	}
 	previous := b.overlays
-	b.overlays = b.minuteCloseOverlays
+	if b.alignedSeeds(bar) {
+		b.overlays = b.seedOverlays
+	} else {
+		if err := b.advanceMinute(bar, bar.CloseTime); err != nil {
+			return err
+		}
+		b.overlays = b.minuteCloseOverlays
+	}
 	defer func() { b.overlays = previous }()
 	for _, item := range b.technology.MFI {
-		if !item.Enable || !b.indicatorCacheable[item.Name] {
+		if !item.Enable || !b.indicatorCacheable[item.Name] || b.unreadMFI(item.Name) {
 			continue
 		}
 		start, ok := b.indicatorWindowStart(item.KlineInterval)
@@ -263,12 +294,45 @@ func (b *historicalEnvironment) advanceClosedGate(bar Bar) error {
 			continue
 		}
 		price := b.cachedKlinePriceSeries(item.KlineInterval, bar.CloseTime)
-		v, err := b.replayIndicator(indicatorTask{group: "mfi", item: item, price: price})
+		v, err := b.plannedValue(indicatorTask{group: "mfi", item: item, price: price})
 		if err == nil {
 			b.indicatorCache[item.Name] = cachedIndicatorValue{windowStart: start, value: v}
 		}
 	}
 	return nil
+}
+
+// At an exact interval boundary the first minute is the entire
+// forming candle. Avoid rebuilding unrelated intervals while in a trade.
+// Do not move the overlay clock: the next full evaluation must catch up.
+func (b *historicalEnvironment) alignedSeeds(bar Bar) bool {
+	if b.entry.ticker || bar.Interval != "1m" || bar.CloseTime != bar.OpenTime+59999 {
+		return false
+	}
+	if b.seedOverlays == nil {
+		b.seedOverlays = make(map[string]Bar)
+	}
+	clear(b.seedOverlays)
+	for _, item := range b.technology.MFI {
+		if !item.Enable || !b.indicatorCacheable[item.Name] || b.unreadMFI(item.Name) {
+			continue
+		}
+		interval := item.KlineInterval
+		start, err := b.cachedIntervalWindowStart(interval, bar.CloseTime)
+		if err != nil {
+			return false
+		}
+		if b.indicatorCache[item.Name].windowStart == start {
+			continue
+		}
+		if start != bar.OpenTime {
+			return false
+		}
+		sample := bar
+		sample.Interval = interval
+		b.seedOverlays[b.replayKey(interval)] = sample
+	}
+	return true
 }
 
 // Keep causal state current even when no close rule can pass the ROI gate.
@@ -326,13 +390,13 @@ func (builder *historicalEnvironment) advanceMinuteCloseOverlays(minute Bar, asO
 			}
 			continue
 		}
-		mergeReplayMinute(&current, minute, asOf)
+		mergeReplayMinute(&current, &minute, asOf)
 		builder.minuteCloseOverlays[key] = current
 	}
 	return nil
 }
 
-func mergeReplayMinute(current *Bar, minute Bar, asOf int64) {
+func mergeReplayMinute(current, minute *Bar, asOf int64) {
 	if minute.High > current.High {
 		current.High = minute.High
 	}
@@ -350,6 +414,7 @@ func mergeReplayMinute(current *Bar, minute Bar, asOf int64) {
 // Replay skipped observations once for intervals that are still forming.
 // A discontinuity or an unaligned boundary uses the normal full rebuild.
 func (b *historicalEnvironment) catchUpOverlays(skipped []Bar, next Bar) {
+	b.ticks.flush(b)
 	last := skipped[len(skipped)-1]
 	if next.OpenTime != last.OpenTime+60000 {
 		return
@@ -364,14 +429,34 @@ func (b *historicalEnvironment) catchUpOverlays(skipped []Bar, next Bar) {
 		if !ok || err != nil {
 			return
 		}
+		remaining := skipped
 		if current.OpenTime != start {
-			if next.OpenTime != start {
+			if next.OpenTime == start {
+				continue
+			}
+			// A shorter interval may have restarted inside the skipped
+			// span. Only its trailing minutes are still relevant.
+			index := len(skipped) - int((next.OpenTime-start)/60000)
+			if index < 0 || index >= len(skipped) || skipped[index].OpenTime != start {
 				return
 			}
-			continue
+			current = skipped[index]
+			current.Symbol, current.Interval = b.dataset.Symbol, interval
+			remaining = skipped[index+1:]
 		}
-		for i := range skipped {
-			mergeReplayMinute(&current, skipped[i], skipped[i].CloseTime)
+		// Both bound rule sets must agree that only open/close can be
+		// observed. Completed rows always come from the exchange series.
+		// Otherwise retain the exact chronological aggregation.
+		if w := b.entry; w != nil && w.plan != nil && w.plan.active && b.exit != nil {
+			mask := w.sources["kline_"+interval]
+			if mask != 0 && (w.aggregate|b.exit.aggregate)&mask == 0 {
+				current.CloseTime, current.Close = last.CloseTime, last.Close
+				b.minuteCloseOverlays[key] = current
+				continue
+			}
+		}
+		for i := range remaining {
+			mergeReplayMinute(&current, &remaining[i], remaining[i].CloseTime)
 		}
 		b.minuteCloseOverlays[key] = current
 	}
@@ -716,7 +801,7 @@ func buildIntrabarOverlays(dataset Dataset, partialMinute Bar, asOf int64) (map[
 		overlay.Symbol, overlay.Interval, overlay.OpenTime = dataset.Symbol, interval, windowStart
 		if len(completed) > 0 {
 			overlay = aggregatePartialBars(dataset.Symbol, interval, windowStart, asOf, completed)
-			mergeReplayMinute(&overlay, partialMinute, asOf)
+			mergeReplayMinute(&overlay, &partialMinute, asOf)
 		}
 		overlays[BarSeriesKey(dataset.Symbol, interval)] = overlay
 	}
@@ -783,7 +868,8 @@ func aggregatePartialBars(symbol, interval string, openTime, closeTime int64, ba
 	result.High = bars[0].High
 	result.Low = bars[0].Low
 	result.Close = bars[len(bars)-1].Close
-	for _, bar := range bars {
+	for i := range bars {
+		bar := &bars[i]
 		if bar.High > result.High {
 			result.High = bar.High
 		}

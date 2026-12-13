@@ -1,7 +1,8 @@
 package backtest
 
 import (
-	"strings"
+	markettypes "go_binance_futures/types"
+	"go_binance_futures/utils"
 
 	"github.com/expr-lang/expr/ast"
 	"github.com/expr-lang/expr/builtin"
@@ -11,10 +12,12 @@ import (
 // Only pure scalar operations with validated inputs are eligible. The
 // language's own numeric helpers preserve mixed int/float comparisons.
 type windowExpr struct {
-	eval   func() any
-	live   bool
-	number func() float64
-	cost   int
+	eval      func() any
+	live      bool
+	number    func() float64
+	cost      int
+	guards    []windowExpr
+	priceTest bool
 }
 
 type windowCompiler struct {
@@ -22,6 +25,8 @@ type windowCompiler struct {
 	locals    map[string]windowExpr
 	pointer   *float64
 	liveReads int
+	dynamic   int
+	ordered   bool
 	cost      int
 }
 
@@ -91,7 +96,7 @@ func (c *windowCompiler) logical(a, b windowExpr, stop bool) windowExpr {
 		left := w.observed
 		w.observed = parent
 		right := b.eval().(bool)
-		if right != stop {
+		if c.ordered || right != stop {
 			w.observed |= left
 		}
 		return right
@@ -190,57 +195,35 @@ func (c *windowCompiler) compileNode(node ast.Node) windowExpr {
 		if _, ok := c.locals[n.Name]; ok {
 			break
 		}
+		before := c.dynamic
 		v := c.compile(n.Value)
 		if v.eval == nil {
 			break
 		}
 		local := c.local(v)
 		local.cost = v.cost
+		local.guards = v.guards
 		c.locals[n.Name] = local
+		check := c.dynamic != before
 		body := c.compile(n.Expr)
 		delete(c.locals, n.Name)
+		if check && body.eval != nil {
+			// Expr evaluates let bindings even when their uses short-circuit.
+			return windowExpr{eval: func() any { local.eval(); return body.eval() }, live: local.live || body.live}
+		}
 		return body
 	case *ast.MemberNode:
 		if id, ok := n.Node.(*ast.IdentifierNode); ok && c.window.closing && id.Value == "Position" && !n.Optional && !n.Method {
-			if f, ok := n.Property.(*ast.StringNode); ok && f.Value == "EntryPrice" {
-				return floatExpr(func() float64 { return c.window.position.EntryPrice }, false)
-			}
-		}
-		idx, ok := n.Property.(*ast.IntegerNode)
-		if !ok || idx.Value < 0 || idx.Value > 1<<20 || n.Optional || n.Method {
-			break
-		}
-		slot, name := c.bind(n.Node, idx.Value+1)
-		if slot == nil {
-			break
-		}
-		if name != "FundingRate" && !strings.HasPrefix(name, "kline_") {
-			c.cost = 1
-		}
-		live := idx.Value == 0 && name != "FundingRate"
-		if live {
-			c.liveReads++
-			if !strings.HasPrefix(name, "kline_") {
-				if !c.window.closing {
-					break
-				}
-			} else {
-				switch n.Node.(*ast.MemberNode).Property.(*ast.StringNode).Value {
-				case "Amount", "Qps", "High", "Low", "TakerBuyAmount", "TakerBuyRatio":
-					c.window.forming = true
-				case "Close", "Open":
-				default:
-					return windowExpr{}
+			if f, ok := n.Property.(*ast.StringNode); ok {
+				switch f.Value {
+				case "EntryPrice":
+					return floatExpr(func() float64 { return c.window.position.EntryPrice }, false)
+				case "Leverage":
+					return windowExpr{eval: func() any { return c.window.env["Position"].(markettypes.FuturesPositionCode).Leverage }}
 				}
 			}
 		}
-		return floatExpr(func() float64 {
-			if live {
-				c.window.observed |= liveMinute
-			}
-			c.window.observed |= slot.source
-			return slot.series()[idx.Value]
-		}, live)
+		return c.indexed(n)
 	case *ast.UnaryNode:
 		v := c.compile(n.Node)
 		if v.eval == nil {
@@ -259,7 +242,7 @@ func (c *windowCompiler) compileNode(node ast.Node) windowExpr {
 		if timed := c.clockGuard(n); timed.eval != nil {
 			return timed
 		}
-		if !c.window.closing && c.pointer == nil && (n.Operator == "&&" || n.Operator == "and") {
+		if !c.ordered && !c.window.closing && c.pointer == nil && (n.Operator == "&&" || n.Operator == "and") {
 			return c.conjunction(n)
 		}
 		a, b := c.compile(n.Left), c.compile(n.Right)
@@ -282,6 +265,9 @@ func (c *windowCompiler) compileNode(node ast.Node) windowExpr {
 		case "||", "or":
 			return c.logical(a, b, true)
 		}
+		if !c.window.closing && !c.ordered && c.pointer == nil && !b.live && (n.Operator == ">" || n.Operator == "<") && isMinutePrice(n.Left) {
+			return c.priceComparison(n.Operator, a, b)
+		}
 		if a.number != nil || b.number != nil {
 			if op := floatBinary(n, a, b); op.eval != nil {
 				return op
@@ -301,6 +287,28 @@ func (c *windowCompiler) compileNode(node ast.Node) windowExpr {
 			}
 			return y.eval()
 		}, live: cond.live || x.live || y.live}
+	case *ast.CallNode:
+		id, ok := n.Callee.(*ast.IdentifierNode)
+		if !ok || len(n.Arguments) != 1 || c.pointer != nil || c.locals[id.Value].eval != nil {
+			break
+		}
+		if _, shadowed := c.window.names[id.Value]; shadowed {
+			break
+		}
+		var f func([]float64) bool
+		switch id.Value {
+		case "IsAsc":
+			f = utils.IsAsc
+		case "IsDesc":
+			f = utils.IsDesc
+		default:
+			return windowExpr{}
+		}
+		values, live := c.seriesValues(n.Arguments[0])
+		if values == nil {
+			break
+		}
+		return windowExpr{live: live, eval: func() any { return f(values()) }}
 	case *ast.BuiltinNode:
 		return c.call(n)
 	}
@@ -326,11 +334,19 @@ func (c *windowCompiler) call(n *ast.BuiltinNode) windowExpr {
 	}
 	switch n.Name {
 	case "len":
+		if s, ok := args[0].(*ast.SliceNode); ok && len(args) == 1 {
+			values, live := c.slice(s)
+			if values == nil {
+				return windowExpr{}
+			}
+			return windowExpr{live: live, eval: func() any { return len(values()) }}
+		}
 		if slot, _ := c.bind(args[0], 0); slot != nil && len(args) == 1 {
+			slot.full = true
 			return windowExpr{eval: func() any { c.window.observed |= slot.source; return len(slot.series()) }}
 		}
 		return windowExpr{}
-	case "abs", "float":
+	case "abs", "float", "int", "ceil", "floor", "round":
 		v := c.compile(args[0])
 		if len(args) != 1 || v.eval == nil {
 			return windowExpr{}
@@ -349,42 +365,30 @@ func (c *windowCompiler) call(n *ast.BuiltinNode) windowExpr {
 			return windowExpr{}
 		}
 		return windowExpr{eval: func() any { return f(v.eval()) }, live: v.live}
-	case "min", "max", "mean", "sum", "all":
+	case "min", "max", "mean", "sum", "median", "all", "any", "none", "one", "count":
 	default:
 		return windowExpr{}
 	}
 	if c.pointer != nil {
 		return windowExpr{}
 	}
-	if n.Name == "all" && len(args) != 2 {
+	pred := n.Name == "all" || n.Name == "any" || n.Name == "none" || n.Name == "one" || n.Name == "count"
+	if pred && len(args) != 2 {
 		return windowExpr{}
 	}
 	var values func() []float64
 	live := false
-	if s, ok := args[0].(*ast.SliceNode); ok {
-		lo, x := s.From.(*ast.IntegerNode)
-		hi, y := s.To.(*ast.IntegerNode)
-		if !x || !y || lo.Value < 0 || hi.Value <= lo.Value || hi.Value > 1<<20 {
-			return windowExpr{}
-		}
-		// Funding samples are final at publication, including index zero.
-		// Other series keep a changing forming row at that index.
-		slot, name := c.bind(s.Node, hi.Value)
-		if slot == nil || (lo.Value == 0 && name != "FundingRate") {
-			return windowExpr{}
-		}
-		values = func() []float64 { c.window.observed |= slot.source; return slot.series()[lo.Value:hi.Value] }
-		if n.Name != "all" && len(args) != 1 {
-			return windowExpr{}
-		}
-	} else {
+	if len(args) == 1 || pred {
+		values, live = c.seriesValues(args[0])
+	}
+	if values == nil {
 		items := args
 		if arr, ok := args[0].(*ast.ArrayNode); ok {
-			if len(args) > 1 && n.Name != "all" {
+			if len(args) > 1 && !pred {
 				return windowExpr{}
 			}
 			items = arr.Nodes
-		} else if n.Name == "all" || n.Name == "sum" {
+		} else if pred || n.Name == "sum" {
 			return windowExpr{}
 		}
 		if len(items) == 0 || len(items) > 128 {
@@ -421,26 +425,45 @@ func (c *windowCompiler) call(n *ast.BuiltinNode) windowExpr {
 			return buf
 		}
 	}
-	if n.Name == "all" {
+	if pred {
 		predicate, ok := args[1].(*ast.PredicateNode)
 		if !ok {
 			return windowExpr{}
 		}
-		var element float64
 		before := c.liveReads
-		c.pointer = &element
-		test := c.compile(predicate.Node)
-		c.pointer = nil
-		if test.eval == nil {
+		match := c.collectionMatcher(predicate.Node)
+		if match == nil {
 			return windowExpr{}
 		}
 		return windowExpr{eval: func() any {
-			for _, element = range values() {
-				if !test.eval().(bool) {
+			hits := 0
+			for i, element := range values() {
+				if !match(element, i == 0) {
+					if n.Name == "all" {
+						return false
+					}
+					continue
+				}
+				hits++
+				switch n.Name {
+				case "any":
+					return true
+				case "none":
 					return false
+				case "one":
+					if hits > 1 {
+						return false
+					}
 				}
 			}
-			return true
+			switch n.Name {
+			case "count":
+				return hits
+			case "one":
+				return hits == 1
+			default:
+				return n.Name != "any"
+			}
 		}, live: live || c.liveReads != before}
 	}
 	if n.Name == "sum" || n.Name == "mean" {
@@ -450,10 +473,23 @@ func (c *windowCompiler) call(n *ast.BuiltinNode) windowExpr {
 			for _, x := range a {
 				sum += x
 			}
-			if n.Name == "mean" {
+			if n.Name == "mean" && len(a) > 0 {
 				return sum / float64(len(a))
 			}
 			return sum
+		}, live)
+	}
+	if n.Name == "min" || n.Name == "max" {
+		high := n.Name == "max"
+		return floatExpr(func() float64 {
+			row := values()
+			best := row[0]
+			for _, v := range row[1:] {
+				if (high && v > best) || (!high && v < best) {
+					best = v
+				}
+			}
+			return best
 		}, live)
 	}
 	fn := builtin.Builtins[builtin.Index[n.Name]].Func
@@ -510,10 +546,11 @@ func floatBinary(n *ast.BinaryNode, a, b windowExpr) windowExpr {
 }
 
 // Only validated pure entry expressions reach this path. Check direct
-// market fields before computing derived series. Preserve order within
-// each group and keep the original VM for any unsupported operation.
+// market fields before computing derived series. Keep live guards
+// ahead of the expensive terms they protect.
 func (c *windowCompiler) conjunction(root ast.Node) windowExpr {
-	var cheap, derived []windowExpr
+	var cheap, prices, derived []windowExpr
+	split := -1
 	var visit func(ast.Node) bool
 	visit = func(node ast.Node) bool {
 		if n, ok := node.(*ast.BinaryNode); ok && (n.Operator == "&&" || n.Operator == "and") {
@@ -523,7 +560,20 @@ func (c *windowCompiler) conjunction(root ast.Node) windowExpr {
 		if v.eval == nil {
 			return false
 		}
-		if v.cost == 0 && !v.live {
+		if v.live && split < 0 {
+			split = len(derived)
+		}
+		if len(v.guards) > 0 {
+			for _, part := range v.guards {
+				if part.cost == 0 {
+					cheap = append(cheap, part)
+				} else {
+					derived = append(derived, part)
+				}
+			}
+		} else if v.priceTest {
+			prices = append(prices, v)
+		} else if !v.live && v.cost == 0 {
 			cheap = append(cheap, v)
 		} else {
 			derived = append(derived, v)
@@ -533,15 +583,63 @@ func (c *windowCompiler) conjunction(root ast.Node) windowExpr {
 	if !visit(root) {
 		return windowExpr{}
 	}
-	all := append(cheap, derived...)
-	out := all[0]
-	for _, v := range all[1:] {
-		if out.live || v.live {
-			out, v = c.memo(out), c.memo(v)
+	// Keep stable rejections ahead of price tests, and price tests
+	// ahead of live indicator work.
+	if len(prices) > 0 {
+		derived = append(derived[:split:split], append(prices, derived[split:]...)...)
+	}
+	terms := append(cheap, derived...)
+	// Expose pure let-bound conjunctions to their parent. This allows
+	// inexpensive price checks across different variables to run before
+	// either variable requests an indicator. Keep live guards in place.
+	var guards []windowExpr
+	if len(terms) <= 64 {
+		guards = append([]windowExpr(nil), terms...)
+	}
+	var out windowExpr
+	for len(terms) > 0 {
+		end := 1
+		for end < len(terms) && !terms[0].live && !terms[end].live {
+			end++
 		}
-		out = c.logical(out, v, false)
+		v := c.predicateGroup(terms[:end])
+		if out.eval == nil {
+			out = v
+		} else {
+			out = c.logical(c.memo(out), c.memo(v), false)
+		}
+		terms = terms[end:]
+	}
+	if !out.live {
+		out.guards = guards
 	}
 	return out
+}
+
+// A failed predicate alone proves the conjunction false. Try that
+// predicate first on the next evaluation, retaining only its dependencies.
+// The ordering belongs to this compiled rule and this replay only.
+func (c *windowCompiler) predicateGroup(terms []windowExpr) windowExpr {
+	if len(terms) == 1 {
+		return terms[0]
+	}
+	w := c.window
+	return windowExpr{eval: func() any {
+		parent := w.observed
+		var passed uint64
+		for i, term := range terms {
+			w.observed = parent
+			if !term.eval().(bool) {
+				if i > 0 {
+					terms[0], terms[i] = term, terms[0]
+				}
+				return false
+			}
+			passed |= w.observed
+		}
+		w.observed = passed
+		return true
+	}}
 }
 
 // Recognize a periodic time gate. Its result remains constant until
@@ -577,4 +675,68 @@ func (c *windowCompiler) clockGuard(n *ast.BinaryNode) windowExpr {
 		}
 		return before == (n.Operator == "<")
 	}}
+}
+
+// Evaluate a numeric comparison bound once per non-empty collection.
+// More complex predicates retain the normal per-element evaluation.
+func (c *windowCompiler) collectionMatcher(node ast.Node) func(float64, bool) bool {
+	var element float64
+	c.pointer = &element
+	defer func() { c.pointer = nil }()
+	if n, ok := node.(*ast.BinaryNode); ok {
+		ptr, left := n.Left.(*ast.PointerNode)
+		other := n.Right
+		if !left {
+			ptr, _ = n.Right.(*ast.PointerNode)
+			other = n.Left
+		}
+		if ptr != nil && ptr.Name == "" && scalarBound(other) {
+			if compare := numericComparisons[n.Operator]; compare != nil {
+				read := c.compile(other).number
+				if v, ok := other.(*ast.IntegerNode); ok {
+					read = func() float64 { return float64(v.Value) }
+				}
+				if read != nil {
+					var bound float64
+					return func(value float64, first bool) bool {
+						if first {
+							bound = read()
+						}
+						if left {
+							return compare(value, bound)
+						}
+						return compare(bound, value)
+					}
+				}
+			}
+		}
+	}
+	test := c.compile(node)
+	if test.eval == nil {
+		return nil
+	}
+	return func(value float64, _ bool) bool { element = value; return test.eval().(bool) }
+}
+
+func scalarBound(node ast.Node) bool {
+	switch n := node.(type) {
+	case *ast.IntegerNode, *ast.FloatNode, *ast.IdentifierNode:
+		return true
+	case *ast.MemberNode:
+		return scalarBound(n.Node) && scalarBound(n.Property)
+	case *ast.StringNode:
+		return true
+	case *ast.BinaryNode:
+		return scalarBound(n.Left) && scalarBound(n.Right)
+	}
+	return false
+}
+
+var numericComparisons = map[string]func(float64, float64) bool{
+	"<":  func(a, b float64) bool { return a < b },
+	">":  func(a, b float64) bool { return a > b },
+	"<=": func(a, b float64) bool { return a <= b },
+	">=": func(a, b float64) bool { return a >= b },
+	"==": func(a, b float64) bool { return a == b },
+	"!=": func(a, b float64) bool { return a != b },
 }

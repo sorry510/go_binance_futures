@@ -3,7 +3,10 @@ package backtest
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/expr-lang/expr"
@@ -21,9 +24,9 @@ func TestEntryWindowParity(t *testing.T) {
 		{"live", `let a=mean(kline_1h.Close[1:4]);let b=kline_1h.Close[0];let c=a>0?min([a,ema_1h_3.Data[1]]):0; b>c && NowTime % 3600000 >= 1800000`, true},
 		{"price", "NowPrice > 0", true},
 		{"unknown", "SystemStartTime > 0", false},
-		{"dynamic", "kline_1h.Close[NowTime % 2] > 0", false},
-		{"current", "ema_1h_3.Data[0] > 0", false},
-		{"slice", "mean(kline_1h.Close[0:3]) > 0", false},
+		{"dynamic", "kline_1h.Close[NowTime % 2] > 0", true},
+		{"current", "ema_1h_3.Data[0] > 0", true},
+		{"slice", "mean(kline_1h.Close[0:3]) > 0", true},
 		{"ticker", "NowSymbolHigh > 0", false},
 		{"high", "kline_1h.High[0] > 0", true},
 	} {
@@ -174,6 +177,19 @@ func TestBoundExpressionsMatchExprEachMinute(t *testing.T) {
 	bars := d.Bars[BarSeriesKey("BTCUSDT", "1m")]
 	d.Funding = []Funding{{FundingTime: bars[490].CloseTime, FundingRate: -0.001}, {FundingTime: bars[500].CloseTime, FundingRate: -0.001}, {FundingTime: bars[610].CloseTime, FundingRate: -0.001}, {FundingTime: bars[623].CloseTime, FundingRate: 0.003}}
 	codes := []string{
+		`let p=NowPrice; count(kline_1h.Close[0:5], p*0.98<=#)==count(kline_1h.Close[0:5], #>=p*0.98)`,
+		`all(kline_1h.High[1:1], #>kline_1h.Low[NowTime%2+999]) && none(kline_1h.Low[2:2], #!=NowPrice)`,
+		`any(kline_1h.Low[0:4], # > #*0.99) && one(kline_1h.High[0:1], # > 1)`,
+		`let i=NowTime%3; count(ema_1h_3.Data[0:4], #>ema_1h_3.Data[i])>0 && rsi_1h_3.Data[i]>5`,
+		`let i = kline_1h.Close[0]>kline_1h.Open[0]?0:2; ema_1h_3.Data[i] >= kline_1h.Close[i+1]`,
+		`let i=NowTime%7; mean(kline_1h.Close[i:i+3])>median(kline_1h.Close[0:3])`,
+		`let i=NowTime%3; count(kline_1h.High[0:5], #>kline_1h.Close[i])>1 && any(kline_1h.Low[1:4], #<=NowPrice)`,
+		`none(kline_1h.Close[1:4], # < 0) && one(kline_1h.Close[0:1], #==NowPrice)`,
+		`round(kline_1h.Close[0]) >= ceil(kline_1h.Open[0]) && int(floor(kline_1h.Close[0]))>0`,
+		`IsAsc(kline_1h.Low[0:3]) || IsDesc(ema_1h_3.Data[0:4])`,
+		`mean(ema_1h_3.Data)>kline_1h.Close[-1] && len(kline_1h.Close[2:])>1`,
+		`atr_1h_3.Data[0]>0 && rsi_1h_3.Data[0]>30 && adx_1h_3.ADX[0]>=0 && dc_1h_3.High[0]>=NowPrice`,
+		`let i = NowTime%4; mean(kline_1h.Close[2:i])>=0 && sum(kline_1h.Close[-3:])>0`,
 		`mean(FundingRate.Data[0:2]) > 0`,
 		`NowPrice == kline_1h.Close[0] && NowPrice > (kline_1h.High[0]+kline_1h.Low[0])/2 && kline_1h.TakerBuyRatio[0]>=0`,
 		`let a=kline_1h.Close[0]; let b=a+a; let v=b+b; all(kline_1h.High[1:4],{# < a}) && v==4*a`,
@@ -194,6 +210,8 @@ func TestBoundExpressionsMatchExprEachMinute(t *testing.T) {
 				t.Fatal(err)
 			}
 			b.enableStandardOptimizations(strategyJSON(r))
+			b.warmupBars, ref.warmupBars = 9, 9
+			b.prepareReplayBuffers()
 			b.entry = newEntryWindow(b, []Rule{r})
 			if b.entry == nil {
 				t.Fatal("expected bound expression")
@@ -570,5 +588,296 @@ func TestStandardWindowPureGuardOrder(t *testing.T) {
 		if i > 600 && b.entry.fields[seriesField{"adx_1h_3", "ADX"}].pending == nil {
 			t.Fatal("unnecessary ADX evaluation")
 		}
+	}
+}
+
+func TestStandardExitGate(t *testing.T) {
+	b, err := newHistoricalEnvironment(cacheFixtureDataset(1200), cacheTechnologyJSON())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := []Rule{
+		{Type: "close_long", Enable: true, Code: "let a=ROI>=16 && Position.Leverage>0;let b=ROI<=-12 && ema_1h_3.Data[1]>0; a || b || ROI<=-20"},
+		{Type: "close_short", Enable: true, Code: "ROI>=20 || ROI<=-9 || NowPrice>99"},
+	}
+	b.enableStandardOptimizations(strategyJSON(rules...))
+	b.entry = newEntryWindow(b, rules)
+	b.exit = newRuleWindow(b, rules, true)
+	if b.entry == nil || b.exit == nil {
+		t.Fatal("missing windows")
+	}
+	long, short := b.exit.programs[0], b.exit.programs[1]
+	if long.gate != (roiBounds{12, 16}) || short.gate != (roiBounds{}) {
+		t.Fatalf("bounds %+v %+v", long.gate, short.gate)
+	}
+	cfg := DefaultRunConfig()
+	cfg.Leverage = 1
+	cfg.TakeProfitPct, cfg.StopLossPct = 3, 3
+	p := &Position{EntryPrice: 90, Side: "LONG", Quantity: 1}
+	if b.skipExit(p, 100, 1, cfg) {
+		t.Fatal("unchecked rule skipped")
+	}
+	long.checked, short.checked = true, true
+	for _, tc := range []struct {
+		entry float64
+		side  string
+		skip  bool
+	}{
+		{90, "LONG", true}, {84, "LONG", false}, {112, "LONG", false}, {110, "LONG", true}, {90, "SHORT", false},
+	} {
+		p.EntryPrice, p.Side = tc.entry, tc.side
+		if b.skipExit(p, 100, 1, cfg) != tc.skip {
+			t.Fatalf("gate %+v, ROI %v", tc, grossROI(p, 100, 1))
+		}
+	}
+	long.disabled = true
+	p.Side = "LONG"
+	if b.skipExit(p, 100, 1, cfg) {
+		t.Fatal("disabled rule skipped")
+	}
+}
+
+func TestStandardMFIPrefix(t *testing.T) {
+	d := cacheFixtureDataset(2400)
+	tech := `{"mfi":[{"enable":true,"name":"flow","kline_interval":"1h","period":3}]}`
+	for _, test := range []struct {
+		code string
+		rows int
+	}{
+		{"Position.Leverage>0 && flow.Data[4]>0", 5},
+		{"len(flow.Data)>3 && flow.Data[2]>0", 13},
+		{"flow.Data[NowTime%2]>0", 13},
+	} {
+		b, err := newHistoricalEnvironment(d, tech)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.warmupBars = 16
+		rules := []Rule{{Type: "long", Enable: true, Code: "flow.Data[1]>=0"}, {Type: "close_long", Enable: true, Code: test.code}}
+		b.enableStandardOptimizations(strategyJSON(rules...))
+		b.prepareReplayBuffers()
+		b.entry, b.exit = newEntryWindow(b, rules), newRuleWindow(b, rules, true)
+		p := b.klinePriceSeries(d.Symbol, "1h", d.EndTime, 16)
+		task := indicatorTask{group: "mfi", item: b.technology.MFI[0], price: p}
+		want, err := calculateIndicatorValue(task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := b.plannedValue(task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		values := reflect.ValueOf(got).FieldByName("Data")
+		ref := reflect.ValueOf(want).FieldByName("Data")
+		if values.Len() != test.rows || !reflect.DeepEqual(values.Interface(), ref.Slice(0, test.rows).Interface()) {
+			t.Fatalf("MFI prefix %s: %v vs %v", test.code, values, ref)
+		}
+		p.Amount[len(p.Amount)-1] = -1
+		if _, err := b.plannedValue(task); err == nil {
+			t.Fatal("invalid MFI tail ignored")
+		}
+	}
+}
+
+func TestStandardStableGuards(t *testing.T) {
+	w := &entryWindow{}
+	c := windowCompiler{window: w}
+	var calls int
+	pass := false
+	test := c.predicateGroup([]windowExpr{
+		{eval: func() any { calls++; w.observed |= 1; return true }},
+		{eval: func() any { w.observed |= 2; return pass }},
+	})
+	for i := 0; i < 3; i++ {
+		pass = i == 2
+		w.observed = 4
+		if test.eval() != pass || (!pass && w.observed != 6) || (pass && w.observed != 7) {
+			t.Fatalf("dependencies: %d", w.observed)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("first term called %d times", calls)
+	}
+}
+
+func TestStandardExitLazyBoundary(t *testing.T) {
+	d := cacheFixtureDataset(2400)
+	bars := d.Bars[BarSeriesKey(d.Symbol, "1m")]
+	tech := `{"ema":[{"name":"avg","enable":true,"kline_interval":"1h","period":3}],"mfi":[{"name":"flow","enable":true,"kline_interval":"1h","period":3}]}`
+	rules := []Rule{
+		{Type: "close_long", Enable: true, Code: "Position.Leverage==4 && ROI>=0 && flow.Data[2]>=0 && avg.Data[1]>0"},
+		{Type: "close_short", Enable: true, Code: "ROI<0 && avg.Data[2]>0"},
+	}
+	b, err := newHistoricalEnvironment(d, tech)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := newHistoricalEnvironment(d, tech)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.warmupBars, ref.warmupBars = 10, 10
+	b.enableStandardOptimizations(strategyJSON(rules...))
+	b.prepareReplayBuffers()
+	b.entry, b.exit = newEntryWindow(b, rules), newRuleWindow(b, rules, true)
+	cfg := DefaultRunConfig()
+	cfg.Leverage = 4
+	pos := &Position{Side: "LONG", EntryPrice: 140, Quantity: 1}
+	cache, reference := map[int]*vm.Program{}, map[int]*vm.Program{}
+	for _, i := range []int{600, 660, 678, 900, 960, 1020, 1740} {
+		if i == 960 {
+			pos = &Position{Side: "SHORT", EntryPrice: 130, Quantity: 2}
+		}
+		bar := bars[i]
+		env, _, err := b.BuildMinuteClose(bar.CloseTime, bar, pos, 1000, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		full, _, err := ref.BuildMinuteClose(bar.CloseTime, bar, pos, 1000, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, ok, e := evaluateWindowRules(rules, pos.Side, env, cache, true, b.exit, nil)
+		_, want, err := evaluateRules(rules, pos.Side, full, reference, true)
+		if e != nil || err != nil || ok != want {
+			t.Fatalf("exit at %d: %v %v %v %v", i, ok, want, e, err)
+		}
+		if b.exit.plan == nil || b.exit.plan.active != (i != 600 && i != 960) {
+			t.Fatalf("unexpected plan at %d", i)
+		}
+	}
+}
+
+func TestStandardDynamicBoundsErrors(t *testing.T) {
+	d := cacheFixtureDataset(1260)
+	bars := d.Bars[BarSeriesKey(d.Symbol, "1m")]
+	d.StartTime = bars[600].OpenTime
+	for _, code := range []string{
+		"let i=NowTime<" + fmt.Sprint(bars[702].CloseTime) + "?1:999; let p=kline_1h.Close[i]; false && p>0",
+		"let i=NowTime<" + fmt.Sprint(bars[702].CloseTime) + "?1:-999; ema_1h_3.Data[i]<0",
+		"let i=NowTime<" + fmt.Sprint(bars[702].CloseTime) + "?1:999; kline_1h.Close[i]<0 && kline_1h.Close[1]<0",
+	} {
+		r := Rule{Name: "dynamic", Type: "long", Enable: true, Code: code}
+		s := StrategySnapshot{TechnologyJSON: cacheTechnologyJSON(), StrategyJSON: strategyJSON(r)}
+		_, ref := (Engine{disableStandardOptimizations: true}).Run(context.Background(), d, s, DefaultRunConfig())
+		_, got := (Engine{}).Run(context.Background(), d, s, DefaultRunConfig())
+		if ref == nil || got == nil || got.Error() != ref.Error() {
+			t.Fatalf("%s: %v / %v", code, ref, got)
+		}
+	}
+}
+
+func TestStandardPriceCrossingAndLivePlan(t *testing.T) {
+	d := cacheFixtureDataset(3600)
+	bars := d.Bars[BarSeriesKey(d.Symbol, "1m")]
+	d.StartTime = bars[600].OpenTime
+	for _, code := range []string{
+		"ema_1h_3.Data[0]>ema_1h_3.Data[1] && NowPrice>kline_1h.Close[1]+0.7 && mean(kline_1h.Amount[0:2])>=0",
+		"NowPrice<kline_1h.Close[1]-10 || (NowPrice>kline_1h.Close[1]+0.9 && adx_1h_3.ADX[0]>=0)",
+		"let i=NowTime%3; kline_1h.Close[i]>kline_1h.Open[i] && count(kline_1h.Close[0:i+2], #>0)>0",
+	} {
+		rules := []Rule{{Name: "enter", Type: "long", Enable: true, Code: code}, {Name: "exit", Type: "close_long", Enable: true, Code: "ROI>0 && Position.EntryPrice>0"}}
+		cfg := DefaultRunConfig()
+		cfg.TakeProfitPct = 0.3
+		snap := StrategySnapshot{TechnologyJSON: cacheTechnologyJSON(), StrategyJSON: strategyJSON(rules...)}
+		want, err := (Engine{disableStandardOptimizations: true}).Run(context.Background(), d, snap, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := (Engine{}).Run(context.Background(), d, snap, cfg)
+		if err != nil || len(want.Trades) < 2 || !reflect.DeepEqual(want, got) {
+			t.Fatalf("%s trades %d/%d: %v", code, len(got.Trades), len(want.Trades), err)
+		}
+	}
+}
+
+// Keep the timing fixtures executable without the local market database.
+// The first 200 four-hour candles provide the same full rolling window as
+// the full-history replay. Compare every output, including each minute.
+func TestStandardReplayScenarios(t *testing.T) {
+	d := cacheFixtureDataset(240 * 210)
+	rows := d.Bars[BarSeriesKey(d.Symbol, "1m")]
+	d.StartTime = rows[240*200].OpenTime
+	for interval, n := range map[string]int{"15m": 15, "4h": 240} {
+		d.Intervals = append(d.Intervals, interval)
+		key := BarSeriesKey(d.Symbol, interval)
+		for i := 0; i+n <= len(rows); i += n {
+			d.Bars[key] = append(d.Bars[key], aggregatePartialBars(d.Symbol, interval, rows[i].OpenTime, rows[i+n-1].CloseTime, rows[i:i+n]))
+		}
+	}
+	d.DataHash = DatasetDataHash(d)
+	d.DatasetSpecHash = DatasetSpecHash(d)
+	for _, name := range []string{"dynamic", "predicates", "live"} {
+		t.Run(name, func(t *testing.T) {
+			raw, err := os.ReadFile("testdata/standard_1m/" + name + ".json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pair []json.RawMessage
+			if err := json.Unmarshal(raw, &pair); err != nil || len(pair) != 2 {
+				t.Fatal("invalid scenario")
+			}
+			s := StrategySnapshot{TechnologyJSON: string(pair[0]), StrategyJSON: string(pair[1])}
+			b, err := newHistoricalEnvironment(d, s.TechnologyJSON)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rules []Rule
+			if err := json.Unmarshal(pair[1], &rules); err != nil {
+				t.Fatal(err)
+			}
+			b.enableStandardOptimizations(s.StrategyJSON)
+			if newEntryWindow(b, rules) == nil || newRuleWindow(b, rules, true) == nil {
+				t.Fatal("unexpected fallback")
+			}
+			cfg := DefaultRunConfig()
+			ref, err := (Engine{disableStandardOptimizations: true}).Run(context.Background(), d, s, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := (Engine{}).Run(context.Background(), d, s, cfg)
+			if err != nil || !reflect.DeepEqual(ref, got) {
+				t.Fatalf("result mismatch for %s: %v", name, err)
+			}
+		})
+	}
+}
+
+func TestStandardEquityPipeline(t *testing.T) {
+	// Use the same optimized rule path with and without the writer.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	d := cacheFixtureDataset(66007)
+	bars := d.Bars[BarSeriesKey(d.Symbol, "1m")]
+	for i := 19000; i < len(bars); i += 791 {
+		d.Funding = append(d.Funding, Funding{FundingTime: bars[i].CloseTime, FundingRate: 0.001})
+	}
+	d.DataHash = DatasetDataHash(d)
+	d.DatasetSpecHash = DatasetSpecHash(d)
+	snap := StrategySnapshot{TechnologyJSON: cacheTechnologyJSON(), StrategyJSON: strategyJSON(Rule{Name: "short", Type: "short", Enable: true, Code: fmt.Sprintf("NowPrice>%g", bars[36000].Close)})}
+	cfg := DefaultRunConfig()
+	want, err := (Engine{}).Run(context.Background(), d, snap, cfg)
+	if err != nil || len(want.Trades) != 1 || want.Trades[0].FundingPnL == 0 || want.Trades[0].ExitReason != "end_of_data" {
+		t.Fatalf("invalid reference: %v, trades %v", err, want.Trades)
+	}
+	runtime.GOMAXPROCS(2)
+	next := 0
+	got, err := (Engine{}).RunWithProgress(context.Background(), d, snap, cfg, func(done, total int) {
+		if done != next || total != len(bars) {
+			t.Fatalf("progress %d/%d, expected %d", done, total, next)
+		}
+		next++
+	})
+	if err != nil || next != len(bars)+1 || !reflect.DeepEqual(want, got) {
+		t.Fatalf("equity pipeline mismatch: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err = (Engine{}).RunWithProgress(ctx, d, snap, cfg, func(done, total int) {
+		if done == 41500 {
+			cancel()
+		}
+	})
+	if err != context.Canceled {
+		t.Fatalf("cancellation: %v", err)
 	}
 }
