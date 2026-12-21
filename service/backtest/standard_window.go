@@ -8,14 +8,18 @@ import (
 
 	"go_binance_futures/feature/strategy/line"
 
-	"github.com/expr-lang/expr/parser"
+	"github.com/expr-lang/expr/ast"
 	"github.com/expr-lang/expr/vm"
 )
 
-// One window belongs to one Standard run. Entry rules may use completed
+// One window belongs to a single replay. Entry rules may use completed
 // values even when an exit rule needs the forming value of the same indicator.
 type entryWindow struct {
+	boundRules                     []Rule
+	replay                         bool
+	resets                         []func()
 	plan                           *entryPlan
+	prepared                       *entryPlan
 	closing                        bool
 	position                       *Position
 	currentTasks                   []indicatorTask
@@ -60,10 +64,14 @@ func newEntryWindow(b *historicalEnvironment, rules []Rule) *entryWindow {
 }
 
 func newRuleWindow(b *historicalEnvironment, rules []Rule, closing bool) *entryWindow {
+	return compileRuleWindow(b, rules, closing, nil)
+}
+
+func compileRuleWindow(b *historicalEnvironment, rules []Rule, closing bool, ticks *adaptiveTicks) *entryWindow {
 	if b.dataset.ExecutionInterval != "1m" || b.dataset.MarketConditionRequired {
 		return nil
 	}
-	w := &entryWindow{closing: closing, sources: map[string]uint64{}, names: map[string]struct{}{}, programs: map[int]*windowProgram{}, fields: map[seriesField]*seriesBinding{}}
+	w := &entryWindow{replay: b.adaptiveOptimized, closing: closing, sources: map[string]uint64{}, names: map[string]struct{}{}, programs: map[int]*windowProgram{}, fields: map[seriesField]*seriesBinding{}}
 	for _, g := range b.indicatorGroupsCache {
 		for _, item := range g.items {
 			if !item.Enable {
@@ -112,7 +120,7 @@ func newRuleWindow(b *historicalEnvironment, rules []Rule, closing bool) *entryW
 			}
 		}
 	}
-	if len(w.keys) == 0 {
+	if len(w.keys) == 0 && ticks == nil {
 		return nil
 	}
 	w.starts = make([]int64, len(w.keys))
@@ -129,24 +137,41 @@ func newRuleWindow(b *historicalEnvironment, rules []Rule, closing bool) *entryW
 		if !r.Enable || !eligible {
 			continue
 		}
-		tree, err := parser.Parse(r.Code)
-		if err != nil {
-			return nil
+		var node ast.Node
+		if b.bindings != nil {
+			node = b.bindings.nodes[r.Code]
 		}
-		c := windowCompiler{window: w, locals: map[string]windowExpr{}}
-		root := c.compile(tree.Node)
+		if node == nil {
+			tree, err := parseReplayRule(r.Code)
+			if err != nil {
+				return nil
+			}
+			node = tree.Node
+		}
+		c := windowCompiler{window: w, locals: map[string]windowExpr{}, ticks: ticks}
+		root := c.compile(node)
 		if c.dynamic > 0 && !closing {
 			// Preserve source-order checks for potentially invalid indices.
 			c = windowCompiler{window: w, locals: map[string]windowExpr{}, ordered: true}
-			root = c.compile(tree.Node)
+			root = c.compile(node)
 		}
 		if root.eval == nil {
 			return nil
 		}
+		if ticks != nil && (c.liveReads != c.trackedReads || c.dynamic != 0) {
+			ticks.unbounded = true
+		}
 		program := &windowProgram{root: c.memo(root)}
+		if w.replay && !closing && c.dynamic == 0 {
+			if b.bindings != nil && b.bindings.nodes[r.Code] != nil {
+				program.direct = b.bindings.direct[r.Code]
+			} else {
+				program.direct = make(directScope).kind(node) == booleanKind
+			}
+		}
 		w.programs[i] = program
 		if closing {
-			program.gate = exitBounds(tree.Node, make(map[string]roiBounds))
+			program.gate = exitBounds(node, make(map[string]roiBounds))
 			side := 0
 			if r.Type == "close_short" {
 				side = 1
@@ -158,6 +183,13 @@ func newRuleWindow(b *historicalEnvironment, rules []Rule, closing bool) *entryW
 	for _, task := range w.currentTasks {
 		for key, slot := range w.fields {
 			if key.name == task.item.Name && slot.current {
+				if ticks != nil {
+					switch task.group {
+					case "ema", "rsi", "adx", "atr":
+					default:
+						return nil
+					}
+				}
 				tasks = append(tasks, task)
 				break
 			}
@@ -245,24 +277,8 @@ func (w *entryWindow) remember(b *historicalEnvironment, env map[string]any) {
 	if w.funding {
 		w.setFundingExpiry(b)
 	}
-	// Bounds are checked before lazy evaluation, including short-circuited
-	// branches. If any input is missing, Expr handles that minute normally.
-	for key, slot := range w.fields {
-		v := reflect.ValueOf(env[key.name])
-		if v.Kind() != reflect.Struct {
-			return
-		}
-		if slot.index == nil {
-			field, ok := v.Type().FieldByName(key.field)
-			if !ok || !field.IsExported() || field.Type != reflect.TypeOf([]float64(nil)) {
-				return
-			}
-			slot.index = field.Index
-		}
-		slot.values = v.FieldByIndex(slot.index).Interface().([]float64)
-		if len(slot.values) < slot.required {
-			return
-		}
+	if !w.bindFields(env) {
+		return
 	}
 	w.env = env
 	if w.closing && len(w.fields) == 0 && !w.ticker && len(w.programs) > 0 {
@@ -272,6 +288,30 @@ func (w *entryWindow) remember(b *historicalEnvironment, env map[string]any) {
 		w.plan = w.compilePlan(b)
 	}
 }
+
+func (w *entryWindow) bindFields(env map[string]any) bool {
+	// Bounds are checked before lazy evaluation, including short-circuited
+	// branches. If any input is missing, Expr handles that minute normally.
+	for key, slot := range w.fields {
+		v := reflect.ValueOf(env[key.name])
+		if v.Kind() != reflect.Struct {
+			return false
+		}
+		if slot.index == nil {
+			field, ok := v.Type().FieldByName(key.field)
+			if !ok || !field.IsExported() || field.Type != reflect.TypeOf([]float64(nil)) {
+				return false
+			}
+			slot.index = field.Index
+		}
+		slot.values = v.FieldByIndex(slot.index).Interface().([]float64)
+		if len(slot.values) < slot.required {
+			return false
+		}
+	}
+	return true
+}
+
 func (w *entryWindow) setFundingExpiry(b *historicalEnvironment) {
 	rows := b.dataset.Funding
 	end := sort.Search(len(rows), func(i int) bool { return rows[i].FundingTime > w.now })
@@ -283,10 +323,10 @@ func (w *entryWindow) setFundingExpiry(b *historicalEnvironment) {
 }
 
 type windowProgram struct {
-	gate              roiBounds
-	machine           vm.VM
-	root              windowExpr
-	checked, disabled bool
+	gate                      roiBounds
+	machine                   vm.VM
+	root                      windowExpr
+	checked, disabled, direct bool
 }
 
 func (w *entryWindow) run(index int, p *vm.Program, env map[string]any) (any, error) {

@@ -20,12 +20,14 @@ type ResolutionProviderFactory func() (historicalmarket.ResolutionProvider, erro
 type adaptiveRunState struct {
 	factory         ResolutionProviderFactory
 	provider        historicalmarket.ResolutionProvider
-	evidence        []historicalmarket.ResolutionEvidence
+	evidence        []string
 	stats           ResolutionStats
 	activity        func(string)
 	closeProfiles   [2]closeRuleROIProfile // LONG, SHORT; compiled once for each run
 	formingProfiles [2]bool                // strict static-input dependency whitelist
 	profilesReady   bool
+	ticks           adaptiveTicks
+	batch           tickBatch
 }
 
 // prepareCloseProfiles reuses the existing conservative ROI dependency analyzer.
@@ -252,7 +254,31 @@ func (state *adaptiveRunState) ensureProvider() (historicalmarket.ResolutionProv
 	return provider, nil
 }
 
+// An idle evidence buffer contains no hashes or provider references.
+// Keep at most two arrays, each with at most 65536 string slots. Take a
+// buffer only upon the first drilldown, never for flat replays.
+var idleEvidence = make(chan []string, 2)
+
+func (state *adaptiveRunState) appendEvidence(value string) {
+	if state.evidence == nil {
+		select {
+		case state.evidence = <-idleEvidence:
+		default:
+			state.evidence = make([]string, 0, 64)
+		}
+	}
+	state.evidence = append(state.evidence, value)
+}
+
 func (state *adaptiveRunState) close() {
+	if v := state.evidence; cap(v) >= 256 && cap(v) <= 65536 {
+		clear(v)
+		select {
+		case idleEvidence <- v[:0]:
+		default:
+		}
+	}
+	state.evidence = nil
 	if state.provider != nil {
 		_ = state.provider.Close()
 	}
@@ -262,7 +288,7 @@ func (state *adaptiveRunState) finalize(result *Result) {
 	if result == nil {
 		return
 	}
-	result.DataHash = MergeResolutionEvidenceHash(result.DataHash, state.evidence...)
+	result.DataHash = replayEvidenceHash(result.DataHash, state.evidence)
 	if state.provider != nil {
 		stats := state.provider.Stats()
 		state.stats.SecondCacheHits = stats.SecondCacheHits
@@ -298,6 +324,25 @@ func (state *adaptiveRunState) evaluateROIClose(
 		return adaptiveCloseDecision{}, nil
 	}
 
+	// A strategy that never reaches a gate needs no intrabar program.
+	if !state.profilesReady {
+		state.prepareCloseProfiles(rules)
+		if environment.adaptiveOptimized {
+			state.ticks.init(environment, rules)
+		}
+	}
+
+	// Intrabar overlays can overwrite shared indicator slices. A minute-close
+	// program must rebind before observing the final candle, even on a same-bar exit.
+	if environment.adaptiveOptimized {
+		environment.ticks.flush(environment)
+		if w := environment.entry; w != nil {
+			w.env = nil
+		}
+		if w := environment.exit; w != nil {
+			w.env = nil
+		}
+	}
 	// Generated strategies commonly use only ROI plus completed [1+] bars in
 	// their close rules. In that case the non-ROI environment is constant for
 	// the whole minute. Prove that property before doing any high-resolution I/O:
@@ -335,6 +380,14 @@ func (state *adaptiveRunState) evaluateROIClose(
 		// chronological full-intrabar evaluation; it must never fail closed.
 	}
 
+	previous := state.ticks.rejected
+	state.ticks.bind(stableEnv, position)
+	carry := false
+	if stableEnv != nil && profile.FormingClose && !profile.Eligible && advanceFunding == nil && !state.ticks.unbounded {
+		carry = state.batch.bind(state.ticks.window, position) && previous
+	} else {
+		state.batch.valid = false
+	}
 	provider, err := state.ensureProvider()
 	if err != nil {
 		return adaptiveCloseDecision{}, err
@@ -342,23 +395,83 @@ func (state *adaptiveRunState) evaluateROIClose(
 	if state.activity != nil {
 		state.activity("resolving_intrabar_data")
 	}
-	seconds, evidence, err := provider.SecondBars(ctx, dataset.Market, dataset.Symbol, bar.OpenTime, bar.CloseTime)
+	var seconds []historicalmarket.Kline
+	var view historicalmarket.SecondWindow
+	var evidence historicalmarket.ResolutionEvidence
+	source, borrow := provider.(*historicalmarket.AdaptiveResolutionProvider)
+	if borrow {
+		if state.stats.SecondDrilldownMinutes == 0 {
+			source.SetReplayEnd(dataset.EndTime)
+		}
+		view, evidence, err = source.ReplayBars(ctx, dataset.Market, dataset.Symbol, bar.OpenTime, bar.CloseTime)
+	} else {
+		seconds, evidence, err = provider.SecondBars(ctx, dataset.Market, dataset.Symbol, bar.OpenTime, bar.CloseTime)
+	}
 	if err != nil {
 		return adaptiveCloseDecision{}, err
 	}
 	state.stats.SecondDrilldownMinutes++
-	state.evidence = append(state.evidence, evidence)
-	sort.Slice(seconds, func(i, j int) bool { return seconds[i].OpenTime < seconds[j].OpenTime })
+	state.appendEvidence(evidence.EvidenceHash)
+	for i := 1; i < len(seconds); i++ {
+		if seconds[i].OpenTime < seconds[i-1].OpenTime {
+			sort.Slice(seconds, func(i, j int) bool { return seconds[i].OpenTime < seconds[j].OpenTime })
+			break
+		}
+	}
 	var partial Bar
-	for _, second := range seconds {
+	n := len(seconds)
+	if borrow {
+		n = view.Len()
+	}
+	for i := 0; i < n; i++ {
+		var second historicalmarket.Kline
+		if borrow {
+			second = view.At(i)
+		} else {
+			second = seconds[i]
+		}
 		if err := ctx.Err(); err != nil {
 			return adaptiveCloseDecision{}, err
 		}
 		if second.OpenTime < bar.OpenTime || second.CloseTime > bar.CloseTime {
 			continue
 		}
+		// The first second establishes the live short-circuit path. Only
+		// consume the rest if the proof covers all prices and gate checks.
+		if i == 0 && carry && borrow {
+			state.ticks.rejected = true
+			if state.batch.covers(&state.ticks, position, config) {
+				hashes, rows := view.RejectTail(0, state.evidence, func(low, high float64) bool { return low >= bar.Low && high <= bar.High })
+				if rows > 0 {
+					state.evidence = hashes
+					state.stats.TradeDrilldownSeconds += n
+					state.stats.TradeRowsVisited += rows
+					state.stats.TradeGatePasses += rows
+					return adaptiveCloseDecision{}, ctx.Err()
+				}
+			}
+			state.ticks.rejected = false
+		}
+		if i == 1 && n >= 4 && borrow && advanceFunding == nil && !profile.Eligible && state.ticks.rejected && (stableEnv != nil || state.ticks.active) {
+			hashes, rows := view.RejectTail(i, state.evidence, func(low, high float64) bool {
+				if !state.ticks.rejectsSecond(position, low, high, config) {
+					return false
+				}
+				roi := grossROI(position, low, config.Leverage)
+				return (config.StopLossPct > 0 && roi <= -config.StopLossPct) || (config.TakeProfitPct > 0 && roi >= config.TakeProfitPct)
+			})
+			if rows > 0 {
+				state.evidence = hashes
+				state.stats.TradeDrilldownSeconds += n - i
+				state.stats.TradeRowsVisited += rows
+				state.stats.TradeGatePasses += rows
+				return adaptiveCloseDecision{}, ctx.Err()
+			}
+		}
 		partialBeforeSecond := partial
-		partial = appendSecondToPartialMinute(partial, bar, second)
+		if stableEnv == nil {
+			partial = appendSecondToPartialMinute(partial, bar, second)
+		}
 		secondCandidate := DetectROICandidate(position, Bar{Low: second.Low, High: second.High}, config)
 		fundingInsideSecond := hasFundingInRange(dataset.Funding, second.OpenTime, second.CloseTime)
 
@@ -397,21 +510,12 @@ func (state *adaptiveRunState) evaluateROIClose(
 			var rule Rule
 			var ok bool
 			if stableEnv != nil {
-				if profile.FormingClose {
-					updateFormingCloseEnvironment(stableEnv, second.Close)
-				}
-				stableEnv["ROI"] = closeROI
-				rule, ok, err = evaluateRules(rules, position.Side, stableEnv, compiled, true)
+				rule, ok, err = state.ticks.evaluate(rules, position.Side, stableEnv, compiled, profile.FormingClose, second.Close, closeROI)
 			} else {
-				env, builtCondition, buildErr := environment.BuildIntrabar(second.CloseTime, partial, position, cash, config)
-				if buildErr != nil {
-					if errors.Is(buildErr, ErrInsufficientHistoricalBars) {
-						continue
-					}
-					return adaptiveCloseDecision{}, buildErr
+				rule, ok, condition, err = state.ticks.partial(environment, partial, position, cash, config, rules, compiled, closeROI)
+				if errors.Is(err, ErrInsufficientHistoricalBars) {
+					continue
 				}
-				condition = builtCondition
-				rule, ok, err = evaluateRules(rules, position.Side, env, compiled, true)
 			}
 			if err != nil {
 				return adaptiveCloseDecision{}, err
@@ -491,23 +595,63 @@ func (state *adaptiveRunState) evaluateTradeROIClose(
 	if state.activity != nil {
 		state.activity("resolving_intrabar_data")
 	}
-	trades, evidence, err := provider.Trades(ctx, dataset.Market, dataset.Symbol, second.OpenTime, second.CloseTime)
-	if err != nil {
-		return adaptiveCloseDecision{}, err
+	var trades []historicalmarket.PublicDataTrade
+	var window historicalmarket.TradeWindow
+	var evidence historicalmarket.ResolutionEvidence
+	var err error
+	var cached bool
+	if source, ok := provider.(*historicalmarket.AdaptiveResolutionProvider); ok {
+		if err := ctx.Err(); err != nil {
+			return adaptiveCloseDecision{}, err
+		}
+		window, evidence, cached = source.ReplaySecond(dataset.Market, dataset.Symbol, second.OpenTime, second.CloseTime)
 	}
+	if !cached {
+		trades, evidence, err = provider.Trades(ctx, dataset.Market, dataset.Symbol, second.OpenTime, second.CloseTime)
+		if err != nil {
+			return adaptiveCloseDecision{}, err
+		}
+		window = historicalmarket.PublicTradeWindow(trades)
+	}
+	count := window.Len()
 	// A second that crosses BOTH ROI gates is chronologically ambiguous.
 	// An empty trade window cannot establish which gate happened first.
-	if len(trades) == 0 {
+	if count == 0 {
 		candidate := DetectROICandidate(position, Bar{Low: second.Low, High: second.High}, config)
 		if candidate.StopPossible && candidate.ProfitPossible {
 			return adaptiveCloseDecision{}, fmt.Errorf("ambiguous 1s ROI gates at %d: no chronological trades", second.OpenTime)
 		}
 	}
 	state.stats.TradeDrilldownSeconds++
-	state.evidence = append(state.evidence, evidence)
+	state.appendEvidence(evidence.EvidenceHash)
+	stable := stableEnv != nil && (profile.Eligible || profile.FormingClose)
+	// Without funding or a possible signal, order cannot affect a valid
+	// second. Preserve the chronological error path for inconsistent input.
+	// A bound partial window can also prove a negative decision when
+	// its reached branch depends only on price and ROI. The next second
+	// uses the independent OHLC aggregate, never this local trade prefix.
+	if (stable || state.ticks.active) && advanceFunding == nil && state.ticks.rejectsBatch(position, second.Low, second.High, config, &partialBeforeSecond) && validReplaySecond(ctx, second, window) {
+		state.stats.TradeRowsVisited += int64(count)
+		state.stats.TradeGatePasses += int64(count)
+		return adaptiveCloseDecision{}, nil
+	}
+	// A mixed gate cannot use the all-pass proof. Verify each price
+	// lane before committing any counters, otherwise replay in order.
+	if count >= 16 && advanceFunding == nil && (stable || state.ticks.active) && state.ticks.rejected && window.Covers(second) {
+		if passes, ok := state.ticks.rejectedLanes(ctx, window, position, config); ok {
+			state.stats.TradeRowsVisited += int64(count)
+			state.stats.TradeGatePasses += passes
+			return adaptiveCloseDecision{}, ctx.Err()
+		}
+	}
 	ensureChronologicalTrades(trades)
 	partial := partialBeforeSecond
-	for _, trade := range trades {
+	// A rejected prefix is only valid inside this second. Keep all volume
+	// additions in source order for the next price or short-circuit branch.
+	var skipPrice float64
+	var skipPassed bool
+	for i := 0; i < count; i++ {
+		trade := window.At(i)
 		if err := ctx.Err(); err != nil {
 			return adaptiveCloseDecision{}, err
 		}
@@ -521,7 +665,16 @@ func (state *adaptiveRunState) evaluateTradeROIClose(
 			return adaptiveCloseDecision{}, fmt.Errorf("trade price %.12f outside 1s range [%.12f, %.12f] at %d", trade.Price, second.Low, second.High, trade.TradeTime)
 		}
 		state.stats.TradeRowsVisited++
-		partial = appendTradeToPartialMinute(partial, minute, trade)
+		if !stable {
+			appendTradeToPartialMinute(&partial, &minute, &trade)
+		}
+		if trade.Price == skipPrice {
+			if skipPassed {
+				state.stats.TradeGatePasses++
+			}
+			continue
+		}
+		skipPrice = 0
 		if advanceFunding != nil {
 			advanceFunding(trade.TradeTime, trade.Price)
 		}
@@ -531,6 +684,9 @@ func (state *adaptiveRunState) evaluateTradeROIClose(
 		roi := grossROI(position, trade.Price, config.Leverage)
 		reason := closeGateReason(roi, config)
 		if reason == "" {
+			if advanceFunding == nil {
+				skipPrice, skipPassed = trade.Price, false
+			}
 			continue
 		}
 		state.stats.TradeGatePasses++
@@ -538,42 +694,49 @@ func (state *adaptiveRunState) evaluateTradeROIClose(
 		condition := stableCondition
 		var rule Rule
 		var ok bool
-		if stableEnv != nil && (profile.Eligible || profile.FormingClose) {
-			if profile.FormingClose {
-				updateFormingCloseEnvironment(stableEnv, trade.Price)
-			}
-			stableEnv["ROI"] = roi
-			rule, ok, err = evaluateRules(rules, position.Side, stableEnv, compiled, true)
-		} else {
-			state.stats.TradeEnvBuilds++
-			env, builtCondition, buildErr := environment.BuildIntrabar(trade.TradeTime, partial, position, cash, config)
-			if buildErr != nil {
-				if errors.Is(buildErr, ErrInsufficientHistoricalBars) {
-					continue
+		if stable {
+			if state.ticks.unchanged(trade.Price, roi) {
+				if advanceFunding == nil {
+					skipPrice, skipPassed = trade.Price, true
 				}
-				return adaptiveCloseDecision{}, buildErr
+				continue
 			}
-			condition = builtCondition
-			rule, ok, err = evaluateRules(rules, position.Side, env, compiled, true)
+			rule, ok, err = state.ticks.evaluate(rules, position.Side, stableEnv, compiled, profile.FormingClose, trade.Price, roi)
+		} else {
+			if state.ticks.needsBuild(environment, &partial) {
+				state.stats.TradeEnvBuilds++
+			} else if state.ticks.unchanged(trade.Price, roi) || state.ticks.sameInputs(&partial, roi) {
+				if advanceFunding == nil && state.ticks.repeatPrice() {
+					skipPrice, skipPassed = trade.Price, true
+				}
+				continue
+			}
+			rule, ok, condition, err = state.ticks.partial(environment, partial, position, cash, config, rules, compiled, roi)
+			if errors.Is(err, ErrInsufficientHistoricalBars) {
+				continue
+			}
 		}
 		if err != nil {
 			return adaptiveCloseDecision{}, err
 		}
 		if !ok {
+			if advanceFunding == nil && (stable || state.ticks.active) && state.ticks.repeatPrice() {
+				skipPrice, skipPassed = trade.Price, true
+			}
 			continue
 		}
 		return adaptiveCloseDecision{
 			Resolved: true, Rule: rule, Reason: reason, SignalTime: trade.TradeTime,
 			Price: trade.Price, ROI: roi, Condition: condition, Resolution: "trades",
-			Evidence: []historicalmarket.ResolutionEvidence{secondEvidence, evidence},
+			Evidence: []historicalmarket.ResolutionEvidence{secondEvidence, window.Evidence(second.OpenTime, second.CloseTime, evidence)},
 		}, nil
 	}
 	return adaptiveCloseDecision{}, nil
 }
 
-func appendTradeToPartialMinute(partial Bar, minute Bar, trade historicalmarket.PublicDataTrade) Bar {
+func appendTradeToPartialMinute(partial, minute *Bar, trade *historicalmarket.ReplayTrade) {
 	if partial.OpenTime == 0 {
-		partial = Bar{Symbol: minute.Symbol, Interval: minute.Interval, OpenTime: minute.OpenTime, CloseTime: trade.TradeTime, Open: trade.Price, High: trade.Price, Low: trade.Price, Close: trade.Price}
+		*partial = Bar{Symbol: minute.Symbol, Interval: minute.Interval, OpenTime: minute.OpenTime, CloseTime: trade.TradeTime, Open: trade.Price, High: trade.Price, Low: trade.Price, Close: trade.Price}
 	} else {
 		partial.CloseTime = trade.TradeTime
 		if trade.Price > partial.High {
@@ -590,7 +753,6 @@ func appendTradeToPartialMinute(partial Bar, minute Bar, trade historicalmarket.
 	if !trade.IsBuyerMaker {
 		partial.TakerBuyQuoteVolume += trade.QuoteQuantity
 	}
-	return partial
 }
 
 func appendSecondToPartialMinute(partial Bar, minute Bar, second historicalmarket.Kline) Bar {

@@ -56,9 +56,11 @@ func priceSelector(field string) func(line.KLinePrice) []float64 {
 }
 
 type plannedIndicator struct {
+	scratch   *replayScratch
 	task      indicatorTask
 	buffer    replayBuffer
 	completed int
+	bandRows  int
 	slots     []*seriesBinding
 	value     any
 	eager     bool
@@ -87,6 +89,9 @@ func (x *plannedIndicator) load() bool {
 		return true
 	}
 	if x.value == nil {
+		if x.live == nil {
+			x.scratch.reserveIndicator(&x.buffer, x.task)
+		}
 		var v any
 		var err error
 		if x.live != nil {
@@ -102,9 +107,19 @@ func (x *plannedIndicator) load() bool {
 				x.asOf = x.live.minuteCloseCurrentAsOf
 			}
 		} else if x.task.group == "boll" || x.task.group == "donchian" {
-			v, err = x.buffer.bands(x.task, x.completed)
+			task := x.task
+			// Independent windows need only the furthest statically read
+			// band plus its lookback. refreshPlan validates the full range.
+			if x.bandRows > 0 {
+				end := x.bandRows + task.item.Period - 1
+				p := &task.price
+				if end > 0 && end < len(p.Close) && len(p.High) == len(p.Close) && len(p.Low) == len(p.Close) {
+					p.Close, p.Low, p.High = p.Close[:end], p.Low[:end], p.High[:end]
+				}
+			}
+			v, err = x.buffer.bands(task, x.completed)
 		} else {
-			v, err = x.buffer.calculate(x.task)
+			v, err = x.buffer.series(x.task)
 		}
 		if err != nil {
 			return false
@@ -137,7 +152,7 @@ func (w *entryWindow) compilePlan(b *historicalEnvironment) *entryPlan {
 			}
 			f := &plan.frames[bits.TrailingZeros64(w.sources[item.Name])]
 			f.interval = item.KlineInterval
-			x := &plannedIndicator{task: indicatorTask{group: g.name, item: item}}
+			x := &plannedIndicator{buffer: replayBuffer{share: b.adaptiveOptimized}, task: indicatorTask{group: g.name, item: item}}
 			switch g.name {
 			case "ma", "ema", "rsi", "adx", "atr", "boll", "kc":
 			case "donchian", "supertrend":
@@ -163,6 +178,15 @@ func (w *entryWindow) compilePlan(b *historicalEnvironment) *entryPlan {
 						f.forming = true
 						x.eager = false
 					}
+				}
+			}
+			if b.adaptiveOptimized && !w.closing && x.live == nil && (g.name == "boll" || g.name == "donchian") {
+				for _, slot := range x.slots {
+					if slot.full {
+						x.bandRows = 0
+						break
+					}
+					x.bandRows = max(x.bandRows, slot.required)
 				}
 			}
 			if x.eager || len(x.slots) > 0 {
@@ -276,6 +300,7 @@ func (w *entryWindow) refreshPlan(b *historicalEnvironment, asOf int64) bool {
 				c.slot.values = c.selectColumn(price)
 			}
 			for _, x := range f.indicators {
+				x.scratch = b.scratch
 				x.task.price = price
 				x.task.windowStart = bar.OpenTime
 				x.completed = completed
@@ -336,6 +361,10 @@ func (w *entryWindow) materialize() {
 		}
 		w.env["kline_"+f.interval] = w.prices[i]
 		for _, x := range f.indicators {
+			if x.bandRows > 0 {
+				x.bandRows = 0
+				x.value = nil
+			}
 			if x.load() {
 				w.env[x.task.item.Name] = x.value
 			}
@@ -379,16 +408,23 @@ func (c *replayColumns) advance(prev line.KLinePrice, delta int) line.KLinePrice
 // Validate the unused tail too, since negative amounts are errors.
 func (b *historicalEnvironment) plannedValue(task indicatorTask) (any, error) {
 	p := task.price
-	if task.group != "mfi" || b.entry == nil || b.exit == nil || task.item.Period < 1 {
+	if task.group != "mfi" || b.entry == nil || task.item.Period < 1 {
 		return b.replayIndicator(task)
 	}
 	rows := 1
-	for _, w := range []*entryWindow{b.entry, b.exit} {
-		if slot := w.fields[seriesField{task.item.Name, "Data"}]; slot != nil {
-			if slot.full {
-				return b.replayIndicator(task)
+	if b.exit == nil {
+		if !b.adaptiveOptimized || b.bindings == nil || b.bindings.mfiRows[task.item.Name] == 0 {
+			return b.replayIndicator(task)
+		}
+		rows = b.bindings.mfiRows[task.item.Name]
+	} else {
+		for _, w := range []*entryWindow{b.entry, b.exit} {
+			if slot := w.fields[seriesField{task.item.Name, "Data"}]; slot != nil {
+				if slot.full {
+					return b.replayIndicator(task)
+				}
+				rows = max(rows, slot.required)
 			}
-			rows = max(rows, slot.required)
 		}
 	}
 	end := rows + task.item.Period
@@ -414,7 +450,7 @@ func (b *historicalEnvironment) unreadMFI(name string) bool {
 // exact full history at a new window so dynamic reads and VM fallback
 // see the same series as static reads.
 func (x *plannedIndicator) loadMovingAverage() bool {
-	v, err := x.buffer.calculate(x.task)
+	v, err := x.buffer.series(x.task)
 	data, ok := v.(line.ConfigData)
 	if err != nil || !ok || len(data.Data) < 2 {
 		return false

@@ -63,12 +63,86 @@ func (client *PublicDataClient) releaseArchives() {
 	client.mu.Unlock()
 }
 
+// Cross-run reuse is process-local and short-lived. File size and mtime
+// alone cannot detect a replaced archive or a restored modification time.
+type verifiedArchiveStamp struct {
+	info    os.FileInfo
+	sha     string
+	checked time.Time
+}
+
+var verifiedZIPs = struct {
+	sync.Mutex
+	entries map[string]verifiedArchiveStamp
+}{entries: make(map[string]verifiedArchiveStamp)}
+
+func verifiedArchiveUnchanged(path, sha string, info os.FileInfo) bool {
+	change := archiveChangeTime(info)
+	if change == 0 {
+		return false
+	}
+	verifiedZIPs.Lock()
+	stamp, ok := verifiedZIPs.entries[path]
+	verifiedZIPs.Unlock()
+	return ok && stamp.sha == sha && time.Since(stamp.checked) < time.Minute &&
+		os.SameFile(info, stamp.info) && info.Size() == stamp.info.Size() &&
+		info.ModTime().Equal(stamp.info.ModTime()) && change == archiveChangeTime(stamp.info)
+}
+
+func verifyArchiveFile(file *os.File, info os.FileInfo, sha string) bool {
+	path := file.Name()
+	if verifiedArchiveUnchanged(path, sha, info) {
+		return true
+	}
+	// Refresh LRU before hashing, so the metadata change is included in
+	// the observed version and cannot mask a concurrent write.
+	now := time.Now()
+	if time.Since(info.ModTime()) >= time.Minute {
+		if os.Chtimes(path, now, now) == nil {
+			next, err := file.Stat()
+			if err != nil || next.Size() != info.Size() {
+				return false
+			}
+			info = next
+		}
+	}
+	hash := sha256.New()
+	read, err := io.Copy(hash, file)
+	if err != nil || read != info.Size() || hex.EncodeToString(hash.Sum(nil)) != sha {
+		return false
+	}
+	after, err := file.Stat()
+	if err != nil || after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) || archiveChangeTime(after) != archiveChangeTime(info) {
+		return false
+	}
+	current, err := os.Stat(path)
+	if err != nil || !os.SameFile(current, after) {
+		return false
+	}
+	if archiveChangeTime(after) != 0 {
+		verifiedZIPs.Lock()
+		if len(verifiedZIPs.entries) >= 2048 {
+			clear(verifiedZIPs.entries)
+		}
+		verifiedZIPs.entries[path] = verifiedArchiveStamp{after, sha, now}
+		verifiedZIPs.Unlock()
+	}
+	return true
+}
+
 func (client *PublicDataClient) loadDiskArchive(spec PublicDataArchiveSpec, archiveURL string) (PublicDataArchive, bool) {
 	target, err := client.archiveTarget(spec, archiveURL)
 	if err != nil {
 		return PublicDataArchive{}, false
 	}
 	client.holdArchive(target)
+	// Missing native second archives are common. Probe metadata before
+	// opening a manifest, without hiding newly published local copies.
+	if spec.Kind == ArchiveKindKlines && spec.Interval == SparseSecondInterval {
+		if _, err := os.Stat(target + ".sha256"); os.IsNotExist(err) {
+			return PublicDataArchive{}, false
+		}
+	}
 	meta, err := os.ReadFile(target + ".sha256")
 	if err != nil {
 		return PublicDataArchive{}, false
@@ -90,13 +164,9 @@ func (client *PublicDataClient) loadDiskArchive(spec PublicDataArchiveSpec, arch
 	if err != nil || !info.Mode().IsRegular() || info.Size() != wantSize {
 		return PublicDataArchive{}, false
 	}
-	hash := sha256.New()
-	read, err := io.Copy(hash, file)
-	if err != nil || read != wantSize || !strings.EqualFold(hex.EncodeToString(hash.Sum(nil)), fields[0]) {
+	if !verifyArchiveFile(file, info, strings.ToLower(fields[0])) {
 		return PublicDataArchive{}, false
 	}
-	now := time.Now()
-	_ = os.Chtimes(target, now, now) // LRU = last successful use
 	return PublicDataArchive{
 		Spec: spec, URL: archiveURL, ChecksumURL: archiveURL + ".CHECKSUM",
 		Path: target, SHA256: strings.ToLower(fields[0]), Size: wantSize, FromCache: true,
@@ -132,9 +202,10 @@ func (client *PublicDataClient) pruneVerifiedArchives() error {
 		return err
 	}
 	type entry struct {
-		path string
-		mod  time.Time
-		size int64
+		path                 string
+		mod                  time.Time
+		size                 int64
+		indexSize, frameSize int64
 	}
 	var list []entry
 	var total int64
@@ -144,7 +215,7 @@ func (client *PublicDataClient) pruneVerifiedArchives() error {
 		}
 		// Aborted downloads leave only BT-3-owned temporary files. Remove
 		// abandoned fragments after one day, never in-progress fragments.
-		if strings.HasPrefix(item.Name(), ".bt3-download-") || strings.HasPrefix(item.Name(), ".bt3-manifest-") {
+		if strings.HasPrefix(item.Name(), ".bt3-index-") || strings.HasPrefix(item.Name(), ".bt3-download-") || strings.HasPrefix(item.Name(), ".bt3-manifest-") {
 			if info, statErr := item.Info(); statErr == nil && time.Since(info.ModTime()) > 24*time.Hour {
 				_ = os.Remove(filepath.Join(client.cacheDir, item.Name()))
 			}
@@ -178,8 +249,10 @@ func (client *PublicDataClient) pruneVerifiedArchives() error {
 		if err != nil || size <= 0 || size != info.Size() {
 			continue
 		}
-		list = append(list, entry{path: target, size: info.Size(), mod: info.ModTime()})
-		total += info.Size()
+		indexSize, _ := derivedFileSize(target+minuteIndexSuffix, minuteMagic)
+		frameSize, _ := derivedFileSize(target+frameSuffix, frameMagic)
+		list = append(list, entry{path: target, size: info.Size(), mod: info.ModTime(), indexSize: indexSize, frameSize: frameSize})
+		total += info.Size() + indexSize + frameSize
 	}
 	if total <= client.maxCacheBytes {
 		return nil
@@ -187,6 +260,29 @@ func (client *PublicDataClient) pruneVerifiedArchives() error {
 	sort.Slice(list, func(i, j int) bool { return list[i].mod.Before(list[j].mod) })
 	activePublicArchives.Lock()
 	defer activePublicArchives.Unlock()
+	// Prefer evicting reproducible indexes to downloading source ZIPs again.
+	for _, item := range list {
+		if total <= client.maxCacheBytes {
+			return nil
+		}
+		if activePublicArchives.paths[item.path] > 0 {
+			continue
+		}
+		if item.frameSize > 0 {
+			if err := os.Remove(item.path + frameSuffix); err == nil || os.IsNotExist(err) {
+				total -= item.frameSize
+			}
+		}
+		if total <= client.maxCacheBytes {
+			return nil
+		}
+		if item.indexSize == 0 {
+			continue
+		}
+		if err := os.Remove(item.path + minuteIndexSuffix); err == nil || os.IsNotExist(err) {
+			total -= item.indexSize
+		}
+	}
 	for _, item := range list {
 		if total <= client.maxCacheBytes {
 			break

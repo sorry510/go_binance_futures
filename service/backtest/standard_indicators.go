@@ -10,6 +10,8 @@ import (
 // rolling seed and the chronological order used by the reference functions.
 // Extending the previous window's Wilder average would change its seed.
 type replayBuffer struct {
+	share             bool
+	published         int
 	data, plus, minus []float64
 	completed         int
 	// Wilder state immediately before the forming sample.
@@ -98,8 +100,8 @@ func (r *replayBuffer) calculate(t indicatorTask) (any, error) {
 			return nil, err
 		}
 		r.plus = resizeReplay(r.plus, size)
-		r.minus = resizeReplay(r.minus, size)
 		if t.group == "kc" {
+			r.minus = resizeReplay(r.minus, size)
 			ema := t
 			ema.group = "ema"
 			buf := replayBuffer{data: r.plus}
@@ -120,6 +122,9 @@ func (r *replayBuffer) calculate(t indicatorTask) (any, error) {
 		}
 		var upper, lower, trend float64
 		for i := size - 1; i >= 0; i-- {
+			if i == 1 {
+				r.seed = [3]float64{r.data[i], 0, 0}
+			}
 			mid := (p.High[i] + p.Low[i]) / 2
 			u, l := mid+m*r.data[i], mid-m*r.data[i]
 			if i == size-1 {
@@ -141,6 +146,10 @@ func (r *replayBuffer) calculate(t indicatorTask) (any, error) {
 				} else if p.Close[i] < lower {
 					trend = -1
 				}
+			}
+			if i == 1 {
+				r.seed[1], r.seed[2] = upper, lower
+				r.seeded = true
 			}
 			r.data[i] = upper
 			if trend > 0 {
@@ -277,8 +286,17 @@ func (r *replayBuffer) adx(p line.KLinePrice, interval string, k int) line.ADXCo
 
 // Allocate the lookup table before any indicator workers start. No worker
 // mutates the map, and duplicate names stay on the original path.
+// Unique indicator names have one writer per task batch. Allocate the
+// calculation workspace only when an indicator actually runs.
+type replayBufferSlot struct{ buf *replayBuffer }
+
 func (b *historicalEnvironment) prepareReplayBuffers() {
-	buffers := make(map[string]*replayBuffer)
+	var buffers map[string]*replayBufferSlot
+	if b.scratch != nil {
+		buffers = b.scratch.buffers
+	} else {
+		buffers = make(map[string]*replayBufferSlot)
+	}
 	for _, g := range b.indicatorGroupsCache {
 		for _, item := range g.items {
 			if !item.Enable {
@@ -290,7 +308,12 @@ func (b *historicalEnvironment) prepareReplayBuffers() {
 			}
 			switch g.name {
 			case "atr", "ema", "rsi", "adx", "boll", "donchian", "mfi", "supertrend", "kc":
-				buffers[item.Name] = &replayBuffer{}
+				if s := b.scratch; s != nil {
+					s.slots = append(s.slots, replayBufferSlot{})
+					buffers[item.Name] = &s.slots[len(s.slots)-1]
+				} else {
+					buffers[item.Name] = &replayBufferSlot{}
+				}
 			default:
 				buffers[item.Name] = nil
 			}
@@ -300,13 +323,18 @@ func (b *historicalEnvironment) prepareReplayBuffers() {
 }
 
 func (b *historicalEnvironment) replayIndicator(t indicatorTask) (any, error) {
-	if buf := b.replayBuffers[t.item.Name]; buf != nil {
+	if slot := b.replayBuffers[t.item.Name]; slot != nil {
+		if slot.buf == nil {
+			slot.buf = &replayBuffer{share: b.adaptiveOptimized}
+			b.scratch.reserveIndicator(slot.buf, t)
+		}
+		buf := slot.buf
 		if (t.group == "boll" || t.group == "donchian") && t.windowStart > 0 {
 			if entry, ok := b.klinePriceCache[t.item.KlineInterval]; ok && entry.windowStart == t.windowStart {
 				return buf.bands(t, entry.completed)
 			}
 		}
-		return buf.calculate(t)
+		return buf.series(t)
 	}
 	return calculateIndicatorValue(t)
 }

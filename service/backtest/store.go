@@ -128,6 +128,19 @@ func (manager *Manager) run(ctx context.Context, row models.AgentBacktestRun, re
 		lastProgress = value
 		manager.updateProgress(row.RunID, stage, value)
 	}
+	snapshot := StrategySnapshot{TemplateID: row.StrategyTemplateID, TemplateName: row.StrategyTemplateName, TechnologyJSON: row.TechnologyJSON, StrategyJSON: row.StrategyJSON, Version: row.StrategyVersion}
+	var stopWarmup func()
+	if row.ResolutionMode == ResolutionModeAdaptive {
+		warmCtx, cancel := context.WithCancel(ctx)
+		var workers sync.WaitGroup
+		workers.Go(func() {
+			// Foreground initialization still handles every validation error.
+			warmAdaptiveEntry(warmCtx, row.Symbol, row.ExecutionInterval, snapshot)
+		})
+		workers.Go(func() { historicalmarket.WarmLocalTradeIndexes(warmCtx, row.Symbol, row.StartTime, row.EndTime) })
+		stopWarmup = sync.OnceFunc(func() { cancel(); workers.Wait() })
+		defer stopWarmup()
+	}
 	datasetBuildStarted := time.Now()
 	dataset, err := manager.builder.BuildWithProgress(ctx, DatasetRequest{Symbol: row.Symbol, ExecutionInterval: row.ExecutionInterval, StartTime: row.StartTime, EndTime: row.EndTime, TechnologyJSON: row.TechnologyJSON, StrategyJSON: row.StrategyJSON}, func(completed, total int) {
 		reportProgress("building_dataset", 5, 25, completed, total)
@@ -166,8 +179,11 @@ func (manager *Manager) run(ctx context.Context, row models.AgentBacktestRun, re
 		lastResolutionActivity = now
 		manager.updateProgress(row.RunID, stage, lastProgress)
 	}
+	if stopWarmup != nil {
+		stopWarmup()
+	}
 	engineStarted := time.Now()
-	result, err := runEngine.RunWithResolution(ctx, dataset, StrategySnapshot{TemplateID: row.StrategyTemplateID, TemplateName: row.StrategyTemplateName, TechnologyJSON: row.TechnologyJSON, StrategyJSON: row.StrategyJSON, Version: row.StrategyVersion}, request.Config, row.ResolutionMode, func(completed, total int) {
+	result, err := runEngine.RunWithResolution(ctx, dataset, snapshot, request.Config, row.ResolutionMode, func(completed, total int) {
 		reportProgress("running_backtest", 35, 55, completed, total)
 	})
 	engineMs := time.Since(engineStarted).Milliseconds()
@@ -181,6 +197,10 @@ func (manager *Manager) run(ctx context.Context, row models.AgentBacktestRun, re
 	saveTiming, err := saveResultWithProgressTimed(ctx, row.RunID, result, func(completed, total int) {
 		reportProgress("saving_results", 90, 9, completed, total)
 	})
+	if row.ResolutionMode == ResolutionModeAdaptive {
+		releaseReplayEquity(result.Equity)
+		result.Equity = nil
+	}
 	saveTotalMs := time.Since(saveStarted).Milliseconds()
 	if err != nil {
 		manager.finishError(row.RunID, ctx, err)

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"go_binance_futures/models"
 
@@ -97,6 +99,7 @@ func (repo *Repository) StoreSparseSecondBars(ctx context.Context, rows []Kline)
 		return 0, err
 	}
 	committed = true
+	sparseRevision.Add(1)
 	return written, nil
 }
 
@@ -172,6 +175,7 @@ func (repo *Repository) StoreSparseTrades(ctx context.Context, rows []PublicData
 		return 0, err
 	}
 	committed = true
+	sparseRevision.Add(1)
 	return written, nil
 }
 
@@ -222,4 +226,53 @@ func validSHA256Hex(value string) bool {
 	}
 	decoded, err := hex.DecodeString(value)
 	return err == nil && len(decoded) == 32
+}
+
+// A read-only replay takes a short snapshot of sparse coverage, never
+// sparse prices. Repository commits invalidate all outstanding snapshots.
+var sparseRevision atomic.Uint64
+
+type sparseBlock struct {
+	market, symbol string
+	start, end     int64
+	empty          bool
+	revision       uint64
+	expires        time.Time
+}
+
+func (p *AdaptiveResolutionProvider) sparseBlockEmpty(ctx context.Context, market, symbol string, start, end int64) bool {
+	if p.writeSparse || start <= 0 || start%60000 != 0 || end-start != 59999 || ctx.Err() != nil {
+		return false
+	}
+	now := time.Now()
+	// Amortize negative database probes across a longer historical run.
+	// Keep the shorter range for a block that contains sparse rows.
+	last := start + 32*60000 - 1
+	if last < start || last >= now.UTC().Truncate(24*time.Hour).UnixMilli() {
+		return false
+	}
+	symbol = strings.ToUpper(symbol)
+	rev := sparseRevision.Load()
+	p.mu.Lock()
+	block := p.sparse
+	p.mu.Unlock()
+	if block.market == market && block.symbol == symbol && start >= block.start && end <= block.end && block.revision == rev && now.Before(block.expires) {
+		return block.empty
+	}
+	const query = `SELECT EXISTS(SELECT 1 FROM market_klines_1s WHERE market=? AND symbol=? AND open_time BETWEEN ? AND ?)
+	OR EXISTS(SELECT 1 FROM market_trades WHERE market=? AND symbol=? AND trade_time BETWEEN ? AND ?)`
+	var found int
+	if err := orm.NewOrm().Raw(query, market, symbol, start, last, market, symbol, start, last).QueryRow(&found); err != nil || ctx.Err() != nil || sparseRevision.Load() != rev {
+		return false
+	}
+	if found != 0 {
+		last = start + frameBatch*60000 - 1
+		if err := orm.NewOrm().Raw(query, market, symbol, start, last, market, symbol, start, last).QueryRow(&found); err != nil || ctx.Err() != nil || sparseRevision.Load() != rev {
+			return false
+		}
+	}
+	p.mu.Lock()
+	p.sparse = sparseBlock{market, symbol, start, last, found == 0, rev, now.Add(time.Second)}
+	p.mu.Unlock()
+	return found == 0
 }

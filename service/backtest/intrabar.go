@@ -202,26 +202,91 @@ func sortPriceEvents(events []PriceEvent) {
 // Evidence order and duplicate references do not affect the resulting hash.
 func MergeResolutionEvidenceHash(base string, evidence ...historicalmarket.ResolutionEvidence) string {
 	hashes := make([]string, 0, len(evidence))
-	seen := map[string]struct{}{}
-	for _, item := range evidence {
-		value := strings.TrimSpace(item.EvidenceHash)
-		if value == "" {
-			continue
-		}
-		if _, ok := seen[value]; ok {
-			continue
-		}
-		seen[value] = struct{}{}
-		hashes = append(hashes, value)
+	for i := range evidence {
+		hashes = append(hashes, evidence[i].EvidenceHash)
 	}
-	if len(hashes) == 0 {
-		return base
+	return mergeEvidenceHashes(base, hashes)
+}
+
+// The caller owns the scratch slice. Sort before deduplication to avoid a
+// second full-size lookup table on long tick replays.
+func mergeEvidenceHashes(base string, hashes []string) string {
+	for i, value := range hashes {
+		hashes[i] = strings.TrimSpace(value)
 	}
-	sort.Strings(hashes)
+	sortEvidence(hashes)
 	h := sha256.New()
 	_, _ = h.Write([]byte("base:" + base + "\n"))
+	var previous string
+	var buf [8192]byte
+	batch := buf[:0]
 	for _, value := range hashes {
-		_, _ = h.Write([]byte("evidence:" + value + "\n"))
+		if value == previous {
+			continue
+		}
+		previous = value
+		if len(batch)+10+len(value) > cap(batch) {
+			h.Write(batch)
+			batch = buf[:0]
+		}
+		batch = append(batch, "evidence:"...)
+		batch = append(batch, value...)
+		batch = append(batch, '\n')
+	}
+	h.Write(batch)
+	if previous == "" {
+		return base
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// Partition long lists by the first three hexadecimal digits, preserving
+// lexicographic order. Noncanonical evidence uses the ordinary string sort.
+func sortEvidence(hashes []string) {
+	if len(hashes) < 8192 || len(hashes) > 262144 {
+		sort.Strings(hashes)
+		return
+	}
+	var offsets [4097]int
+	keys := make([]uint16, len(hashes))
+	for i, s := range hashes {
+		if len(s) != 64 {
+			sort.Strings(hashes)
+			return
+		}
+		var k uint16
+		for j := 0; j < 3; j++ {
+			c := s[j]
+			switch {
+			case c >= '0' && c <= '9':
+				c -= '0'
+			case c >= 'a' && c <= 'f':
+				c -= 'a' - 10
+			default:
+				sort.Strings(hashes)
+				return
+			}
+			k = k*16 + uint16(c)
+		}
+		keys[i] = k
+		offsets[k+1]++
+	}
+	for i := 1; i < len(offsets); i++ {
+		offsets[i] += offsets[i-1]
+	}
+	// Permute in place. Each swap deposits one value in its final bucket.
+	next := offsets
+	for k := 0; k < 4096; k++ {
+		for next[k] < offsets[k+1] {
+			i := next[k]
+			dest := keys[i]
+			j := next[dest]
+			next[dest]++
+			if i != j {
+				hashes[i], hashes[j] = hashes[j], hashes[i]
+				keys[i], keys[j] = keys[j], keys[i]
+			}
+		}
+		sort.Strings(hashes[offsets[k]:offsets[k+1]])
+	}
 }

@@ -54,6 +54,38 @@ func (c *windowCompiler) indexed(n *ast.MemberNode) windowExpr {
 		if slot == nil {
 			return windowExpr{}
 		}
+		if t := c.ticks; t != nil && live {
+			field := n.Node.(*ast.MemberNode)
+			input := tickPrice | tickRange
+			if strings.HasPrefix(field.Node.(*ast.IdentifierNode).Value, "kline_") {
+				switch field.Property.(*ast.StringNode).Value {
+				case "Close":
+					input = tickPrice
+				case "Open", "High", "Low":
+					input = tickRange
+				default:
+					input = tickVolume
+				}
+			}
+			if input == tickPrice|tickRange {
+				name := field.Node.(*ast.IdentifierNode).Value
+				for _, task := range w.currentTasks {
+					if task.item.Name == name {
+						if !indicatorChanged(task.group, false, true) {
+							input = tickPrice
+						} else if !indicatorChanged(task.group, true, false) {
+							input = tickRange
+						}
+						break
+					}
+				}
+			}
+			c.trackedReads++
+			return floatExpr(func() float64 {
+				t.inputs |= input
+				return slot.values[0]
+			}, true)
+		}
 		return floatExpr(func() float64 {
 			if live {
 				w.observed |= liveMinute
@@ -256,6 +288,9 @@ func (c *windowCompiler) transform(n *ast.BuiltinNode) (func() []float64, bool) 
 	}
 	before := c.liveReads
 	var buf []float64
+	if !c.window.closing {
+		c.window.resets = append(c.window.resets, func() { buf = nil })
+	}
 	if n.Name == "filter" {
 		match := c.collectionMatcher(predicate.Node)
 		if match == nil {

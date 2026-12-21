@@ -525,3 +525,24 @@ func TestReplay1mMemoryCacheSkipsCurrentMonth(t *testing.T) {
 		}
 	}
 }
+
+func TestAdaptiveSparseBlockInvalidation(t *testing.T) {
+	setupRepositoryTest(t)
+	repo := NewRepository(nil)
+	ctx := context.Background()
+	start := time.Date(2020, 9, 11, 0, 0, 0, 0, time.UTC).UnixMilli()
+	p := &AdaptiveResolutionProvider{repo: repo}
+	empty := func(at int64) bool { return p.sparseBlockEmpty(ctx, MarketFuturesUSDT, "BTCUSDT", at, at+59999) }
+	if !empty(start) || !empty(start+60000) {
+		t.Fatal("empty block not detected")
+	}
+	at := start + frameBatch*60000 - 1
+	_, err := repo.StoreSparseTrades(ctx, []PublicDataTrade{{Market: MarketFuturesUSDT, Symbol: "BTCUSDT", TradeID: 1, TradeTime: at, Price: 100, Quantity: 1, QuoteQuantity: 100, Source: SourceBinancePublicData, SourceRef: "archive", ArchiveSHA256: strings.Repeat("a", 64)}})
+	if err != nil || empty(start) || !empty(at+1) {
+		t.Fatalf("revision or boundary error: %v", err)
+	}
+	p.writeSparse = true
+	if empty(at + 1) {
+		t.Fatal("writer used negative snapshot")
+	}
+}

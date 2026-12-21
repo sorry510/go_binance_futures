@@ -12,7 +12,6 @@ import (
 	"go_binance_futures/technology"
 
 	"github.com/expr-lang/expr/ast"
-	"github.com/expr-lang/expr/parser"
 )
 
 type cachedKLinePrice struct {
@@ -123,6 +122,9 @@ type indicatorGroup struct {
 }
 
 func (builder *historicalEnvironment) indicatorGroups() []indicatorGroup {
+	if builder.indicatorGroupsCache != nil {
+		return builder.indicatorGroupsCache
+	}
 	return []indicatorGroup{
 		{"ma", builder.technology.MA}, {"ema", builder.technology.EMA}, {"macd", builder.technology.MACD},
 		{"rsi", builder.technology.RSI}, {"kc", builder.technology.KC}, {"boll", builder.technology.BOLL},
@@ -133,28 +135,39 @@ func (builder *historicalEnvironment) indicatorGroups() []indicatorGroup {
 }
 
 func (builder *historicalEnvironment) enableStandardOptimizations(strategyJSON string) {
+	builder.enableReplayRules(nil, strategyJSON)
+}
+
+func (builder *historicalEnvironment) enableReplayRules(rules []Rule, strategyJSON string) {
 	builder.standardOptimizations = true
-	builder.replayKeys = make(map[string]string, len(builder.dataset.Intervals))
+	if s := builder.scratch; s != nil {
+		builder.replayKeys, builder.klinePriceCache, builder.indicatorCache = s.keys, s.prices, s.indicators
+		builder.indicatorPricesScratch, builder.indicatorCachedScratch = s.inputs, s.values
+		builder.indicatorTasksScratch, builder.indicatorResultsScratch = s.tasks, s.results
+	} else {
+		builder.replayKeys = make(map[string]string, len(builder.dataset.Intervals))
+		builder.klinePriceCache = make(map[string]cachedKLinePrice)
+		builder.indicatorCache = make(map[string]cachedIndicatorValue)
+		builder.indicatorPricesScratch = make(map[string]line.KLinePrice)
+		builder.indicatorCachedScratch = make(map[string]interface{})
+	}
 	for _, interval := range builder.dataset.Intervals {
 		builder.replayKeys[interval] = BarSeriesKey(builder.dataset.Symbol, interval)
 	}
-	builder.klinePriceCache = make(map[string]cachedKLinePrice)
-	builder.indicatorCache = make(map[string]cachedIndicatorValue)
-	builder.currentEMACache = make(map[string]cachedCurrentEMA)
-	builder.currentRSICache = make(map[string]cachedCurrentRSI)
-	builder.currentADXCache = make(map[string]cachedCurrentADX)
-	builder.currentROCCache = make(map[string]cachedCurrentROC)
-	builder.currentBOLLCache = make(map[string]cachedCurrentBOLL)
-	builder.currentDonchianCache = make(map[string]cachedCurrentDonchian)
-	builder.currentKCCache = make(map[string]cachedCurrentKC)
-	builder.currentSupertrendCache = make(map[string]cachedCurrentSupertrend)
 	builder.indicatorGroupsCache = builder.indicatorGroups()
-	builder.indicatorPricesScratch = make(map[string]line.KLinePrice)
-	builder.indicatorCachedScratch = make(map[string]interface{})
-	builder.indicatorCacheable = analyzeCompletedIndicatorCacheability(strategyJSON, builder.technology)
+	if !builder.adaptiveOptimized || builder.indicatorCacheable == nil {
+		builder.indicatorCacheable = indicatorCacheability(rules, strategyJSON, builder.technology)
+	}
 }
 
 func analyzeCompletedIndicatorCacheability(strategyJSON string, config technology.TechnologyConfig) map[string]bool {
+	return indicatorCacheability(nil, strategyJSON, config)
+}
+
+func indicatorCacheability(rules []Rule, strategyJSON string, config technology.TechnologyConfig) map[string]bool {
+	return bindingCacheability(rules, strategyJSON, config, nil)
+}
+func bindingCacheability(rules []Rule, strategyJSON string, config technology.TechnologyConfig, plan *bindingPlan) map[string]bool {
 	names := make(map[string]struct{})
 	groups := [][]technology.IndicatorConfig{config.MA, config.EMA, config.MACD, config.RSI, config.KC, config.BOLL, config.ATR, config.ADX, config.MFI, config.OBV, config.CCI, config.ROC, config.KDJ, config.Supertrend, config.Donchian}
 	for _, group := range groups {
@@ -168,8 +181,7 @@ func analyzeCompletedIndicatorCacheability(strategyJSON string, config technolog
 	for name := range names {
 		result[name] = true
 	}
-	var rules []Rule
-	if err := json.Unmarshal([]byte(strategyJSON), &rules); err != nil {
+	if rules == nil && json.Unmarshal([]byte(strategyJSON), &rules) != nil {
 		for name := range result {
 			result[name] = false
 		}
@@ -179,23 +191,32 @@ func analyzeCompletedIndicatorCacheability(strategyJSON string, config technolog
 		if !rule.Enable {
 			continue
 		}
-		tree, err := parser.Parse(rule.Code)
+		if plan != nil {
+			inspectIndicatorNode(plan.nodes[rule.Code], names, result, nil)
+			continue
+		}
+		tree, err := parseReplayRule(rule.Code)
 		if err != nil {
 			for name := range result {
 				result[name] = false
 			}
 			return result
 		}
-		inspectIndicatorNode(tree.Node, names, result)
+		inspectIndicatorNode(tree.Node, names, result, nil)
 	}
 	return result
 }
 
-func inspectIndicatorNode(node ast.Node, names map[string]struct{}, result map[string]bool) {
+func inspectIndicatorNode(node ast.Node, names map[string]struct{}, result map[string]bool, limits map[string]int) {
 	if node == nil {
 		return
 	}
 	if name, index, ok := indicatorIndexedAccess(node, names); ok {
+		if limits != nil && index > 0 && index < 1<<20 {
+			limits[name] = max(limits[name], index+1)
+		} else if limits != nil {
+			result[name] = false
+		}
 		if index < 1 {
 			result[name] = false
 		}
@@ -203,71 +224,82 @@ func inspectIndicatorNode(node ast.Node, names map[string]struct{}, result map[s
 	}
 	if name, from, ok := indicatorSliceAccess(node, names); ok {
 		slice := node.(*ast.SliceNode)
-		inspectIndicatorNode(slice.From, names, result)
-		inspectIndicatorNode(slice.To, names, result)
-		if from < 1 {
+		inspectIndicatorNode(slice.From, names, result, limits)
+		inspectIndicatorNode(slice.To, names, result, limits)
+		if from < 1 || limits != nil {
 			result[name] = false
 		}
 		return
 	}
 	switch n := node.(type) {
 	case *ast.IdentifierNode:
+		if limits != nil && n.Value == "$env" {
+			clear(result)
+		}
 		if _, ok := names[n.Value]; ok {
 			result[n.Value] = false
 		}
 	case *ast.UnaryNode:
-		inspectIndicatorNode(n.Node, names, result)
+		inspectIndicatorNode(n.Node, names, result, limits)
 	case *ast.BinaryNode:
-		inspectIndicatorNode(n.Left, names, result)
-		inspectIndicatorNode(n.Right, names, result)
+		inspectIndicatorNode(n.Left, names, result, limits)
+		inspectIndicatorNode(n.Right, names, result, limits)
 	case *ast.ChainNode:
-		inspectIndicatorNode(n.Node, names, result)
+		inspectIndicatorNode(n.Node, names, result, limits)
 	case *ast.MemberNode:
-		inspectIndicatorNode(n.Node, names, result)
-		inspectIndicatorNode(n.Property, names, result)
+		inspectIndicatorNode(n.Node, names, result, limits)
+		inspectIndicatorNode(n.Property, names, result, limits)
 	case *ast.SliceNode:
-		inspectIndicatorNode(n.Node, names, result)
-		inspectIndicatorNode(n.From, names, result)
-		inspectIndicatorNode(n.To, names, result)
+		inspectIndicatorNode(n.Node, names, result, limits)
+		inspectIndicatorNode(n.From, names, result, limits)
+		inspectIndicatorNode(n.To, names, result, limits)
 	case *ast.CallNode:
-		inspectIndicatorNode(n.Callee, names, result)
+		inspectIndicatorNode(n.Callee, names, result, limits)
 		for _, arg := range n.Arguments {
-			inspectIndicatorNode(arg, names, result)
+			inspectIndicatorNode(arg, names, result, limits)
 		}
 	case *ast.BuiltinNode:
 		// The forming price changes values, but not the number of outputs.
 		if n.Name == "len" && len(n.Arguments) == 1 {
-			if _, ok := indicatorFieldBase(n.Arguments[0], names); ok {
+			if name, ok := indicatorFieldBase(n.Arguments[0], names); ok {
+				if limits != nil {
+					result[name] = false
+				}
 				return
 			}
 		}
 		for _, arg := range n.Arguments {
-			inspectIndicatorNode(arg, names, result)
+			inspectIndicatorNode(arg, names, result, limits)
 		}
 	case *ast.PredicateNode:
-		inspectIndicatorNode(n.Node, names, result)
+		inspectIndicatorNode(n.Node, names, result, limits)
 	case *ast.VariableDeclaratorNode:
-		inspectIndicatorNode(n.Value, names, result)
-		inspectIndicatorNode(n.Expr, names, result)
+		inspectIndicatorNode(n.Value, names, result, limits)
+		inspectIndicatorNode(n.Expr, names, result, limits)
 	case *ast.SequenceNode:
 		for _, child := range n.Nodes {
-			inspectIndicatorNode(child, names, result)
+			inspectIndicatorNode(child, names, result, limits)
 		}
 	case *ast.ConditionalNode:
-		inspectIndicatorNode(n.Cond, names, result)
-		inspectIndicatorNode(n.Exp1, names, result)
-		inspectIndicatorNode(n.Exp2, names, result)
+		inspectIndicatorNode(n.Cond, names, result, limits)
+		inspectIndicatorNode(n.Exp1, names, result, limits)
+		inspectIndicatorNode(n.Exp2, names, result, limits)
 	case *ast.ArrayNode:
 		for _, child := range n.Nodes {
-			inspectIndicatorNode(child, names, result)
+			inspectIndicatorNode(child, names, result, limits)
 		}
 	case *ast.MapNode:
 		for _, pair := range n.Pairs {
-			inspectIndicatorNode(pair, names, result)
+			inspectIndicatorNode(pair, names, result, limits)
 		}
 	case *ast.PairNode:
-		inspectIndicatorNode(n.Key, names, result)
-		inspectIndicatorNode(n.Value, names, result)
+		inspectIndicatorNode(n.Key, names, result, limits)
+		inspectIndicatorNode(n.Value, names, result, limits)
+	case *ast.IntegerNode, *ast.FloatNode, *ast.BoolNode, *ast.StringNode, *ast.NilNode, *ast.PointerNode:
+	default:
+		if limits != nil {
+			clear(result)
+		}
 	}
 }
 
@@ -369,6 +401,9 @@ func (builder *historicalEnvironment) cachedKlinePriceSeries(interval string, as
 			}
 			delta := completed - entry.completed
 			if exists && delta > 0 && delta < entry.limit && entry.limit == builder.warmupBars && len(entry.value.Close) == entry.limit && rows[entry.completed].OpenTime == entry.windowStart {
+				if entry.columns.data == nil && builder.scratch != nil {
+					entry.columns.data = builder.scratch.floats(16 * entry.limit)
+				}
 				p := entry.columns.advance(entry.value, delta)
 				entry.value = p
 				for j := 1; j <= delta; j++ {
@@ -485,12 +520,15 @@ func (builder *historicalEnvironment) runIndicatorTasks(tasks []indicatorTask) [
 	parallel := builder.indicatorParallelScratch[:0]
 	for i := range tasks {
 		if !tasks[i].cacheable {
-			// Current-bar fast paths are validated for 1m-close replay, not
-			// arbitrary 1s/trade partial bars. Preserve the exact legacy
-			// calculation for adaptive intrabar conditions.
-			if builder.adaptiveOptimized {
-				results[i].value, results[i].err = builder.replayIndicator(tasks[i])
-				continue
+			// These kernels only depend on the completed seed and the observed
+			// partial candle. Keep other intrabar calculations on the full path.
+			if builder.adaptiveOptimized && builder.intrabarTickerAsOf != 0 {
+				switch tasks[i].group {
+				case "ema", "rsi", "adx":
+				default:
+					results[i].value, results[i].err = builder.replayIndicator(tasks[i])
+					continue
+				}
 			}
 			results[i].value, results[i].err = builder.currentIndicator(tasks[i])
 			continue
@@ -508,7 +546,7 @@ func (builder *historicalEnvironment) runIndicatorTasks(tasks []indicatorTask) [
 	if workers > len(parallel) {
 		workers = len(parallel)
 	}
-	if workers <= 1 || len(parallel) < 2 || (builder.replayBuffers != nil && builder.warmupBars <= 256) {
+	if workers <= 1 || len(parallel) < 2 || (builder.replayBuffers != nil && (builder.warmupBars <= 256 || (builder.adaptiveOptimized && len(parallel) <= 4 && builder.warmupBars <= 1024))) {
 		for _, index := range parallel {
 			results[index].value, results[index].err = builder.replayIndicator(tasks[index])
 		}
@@ -535,7 +573,7 @@ func (builder *historicalEnvironment) runIndicatorTasks(tasks []indicatorTask) [
 
 func (builder *historicalEnvironment) calculateCurrentROCValue(task indicatorTask) (interface{}, error) {
 	item, p := task.item, task.price
-	if !builder.standardOptimizations || builder.currentROCCache == nil || item.Period <= 0 || len(p.Close) <= item.Period {
+	if !builder.standardOptimizations || item.Period <= 0 || len(p.Close) <= item.Period {
 		return calculateIndicatorValue(task)
 	}
 	entry, ok := builder.currentROCCache[item.Name]
@@ -547,6 +585,9 @@ func (builder *historicalEnvironment) calculateCurrentROCValue(task indicatorTas
 		config, ok := value.(line.ConfigData)
 		if !ok || len(config.Data) == 0 {
 			return value, nil
+		}
+		if builder.currentROCCache == nil {
+			builder.currentROCCache = make(map[string]cachedCurrentROC)
 		}
 		builder.currentROCCache[item.Name] = cachedCurrentROC{windowStart: task.windowStart, interval: item.KlineInterval, period: item.Period, value: config}
 		return config, nil
@@ -566,7 +607,7 @@ func (entry *cachedCurrentROC) update(p line.KLinePrice) {
 
 func (builder *historicalEnvironment) calculateCurrentBOLLValue(task indicatorTask) (interface{}, error) {
 	item, p := task.item, task.price
-	if !builder.standardOptimizations || builder.currentBOLLCache == nil || item.Period <= 0 || len(p.Close) < item.Period {
+	if !builder.standardOptimizations || item.Period <= 0 || len(p.Close) < item.Period {
 		return calculateIndicatorValue(task)
 	}
 	entry, ok := builder.currentBOLLCache[item.Name]
@@ -578,6 +619,9 @@ func (builder *historicalEnvironment) calculateCurrentBOLLValue(task indicatorTa
 		config, ok := value.(line.ConfigData)
 		if !ok || len(config.High) == 0 || len(config.Mid) == 0 || len(config.Low) == 0 {
 			return value, nil
+		}
+		if builder.currentBOLLCache == nil {
+			builder.currentBOLLCache = make(map[string]cachedCurrentBOLL)
 		}
 		builder.currentBOLLCache[item.Name] = cachedCurrentBOLL{windowStart: task.windowStart, interval: item.KlineInterval, period: item.Period, stdDev: item.StdDevMultiplier, value: config}
 		return config, nil
@@ -592,7 +636,7 @@ func (entry *cachedCurrentBOLL) update(p line.KLinePrice) {
 
 func (builder *historicalEnvironment) calculateCurrentDonchianValue(task indicatorTask) (interface{}, error) {
 	item, p := task.item, task.price
-	if !builder.standardOptimizations || builder.currentDonchianCache == nil || item.Period <= 0 || len(p.High) < item.Period || len(p.Low) < item.Period {
+	if !builder.standardOptimizations || item.Period <= 0 || len(p.High) < item.Period || len(p.Low) < item.Period {
 		return calculateIndicatorValue(task)
 	}
 	entry, ok := builder.currentDonchianCache[item.Name]
@@ -604,6 +648,9 @@ func (builder *historicalEnvironment) calculateCurrentDonchianValue(task indicat
 		config, ok := value.(line.ConfigData)
 		if !ok || len(config.High) == 0 || len(config.Mid) == 0 || len(config.Low) == 0 {
 			return value, nil
+		}
+		if builder.currentDonchianCache == nil {
+			builder.currentDonchianCache = make(map[string]cachedCurrentDonchian)
 		}
 		builder.currentDonchianCache[item.Name] = cachedCurrentDonchian{windowStart: task.windowStart, interval: item.KlineInterval, period: item.Period, value: config}
 		return config, nil
@@ -629,7 +676,7 @@ func (entry *cachedCurrentDonchian) update(p line.KLinePrice) {
 
 func (builder *historicalEnvironment) calculateCurrentKCValue(task indicatorTask) (interface{}, error) {
 	item, p := task.item, task.price
-	if !builder.standardOptimizations || builder.currentKCCache == nil || item.Period <= 0 || len(p.High) < 2 || len(p.Low) < 2 || len(p.Close) < 2 {
+	if !builder.standardOptimizations || item.Period <= 0 || len(p.High) < 2 || len(p.Low) < 2 || len(p.Close) < 2 {
 		return calculateIndicatorValue(task)
 	}
 	entry, ok := builder.currentKCCache[item.Name]
@@ -645,6 +692,9 @@ func (builder *historicalEnvironment) calculateCurrentKCValue(task indicatorTask
 		completedATR, err := line.CalculateAtr(p.High[1:], p.Low[1:], p.Close[1:], item.Period)
 		if err != nil || len(completedATR) == 0 {
 			return value, nil
+		}
+		if builder.currentKCCache == nil {
+			builder.currentKCCache = make(map[string]cachedCurrentKC)
 		}
 		builder.currentKCCache[item.Name] = cachedCurrentKC{windowStart: task.windowStart, interval: item.KlineInterval, period: item.Period, multiplier: item.Multiplier, previousClose: p.Close[1], previousATR: completedATR[0], value: config}
 		return config, nil
@@ -665,7 +715,7 @@ func (entry *cachedCurrentKC) update(p line.KLinePrice) {
 
 func (builder *historicalEnvironment) calculateCurrentSupertrendValue(task indicatorTask) (interface{}, error) {
 	item, p := task.item, task.price
-	if !builder.standardOptimizations || builder.currentSupertrendCache == nil || item.Period <= 0 || len(p.High) < 2 || len(p.Low) < 2 || len(p.Close) < 2 {
+	if !builder.standardOptimizations || item.Period <= 0 || len(p.High) < 2 || len(p.Low) < 2 || len(p.Close) < 2 {
 		return calculateIndicatorValue(task)
 	}
 	entry, ok := builder.currentSupertrendCache[item.Name]
@@ -681,6 +731,9 @@ func (builder *historicalEnvironment) calculateCurrentSupertrendValue(task indic
 		previousATR, previousUpper, previousLower, previousTrend, stateErr := completedSupertrendState(p.High[1:], p.Low[1:], p.Close[1:], item.Period, item.Multiplier)
 		if stateErr != nil {
 			return value, nil
+		}
+		if builder.currentSupertrendCache == nil {
+			builder.currentSupertrendCache = make(map[string]cachedCurrentSupertrend)
 		}
 		builder.currentSupertrendCache[item.Name] = cachedCurrentSupertrend{windowStart: task.windowStart, interval: item.KlineInterval, period: item.Period, multiplier: item.Multiplier, previousClose: p.Close[1], previousATR: previousATR, previousFinalUpper: previousUpper, previousFinalLower: previousLower, previousTrend: previousTrend, value: config}
 		return config, nil
@@ -787,7 +840,7 @@ func completedSupertrendState(high, low, close []float64, period int, multiplier
 
 func (builder *historicalEnvironment) calculateCurrentEMAValue(task indicatorTask) (interface{}, error) {
 	item, p := task.item, task.price
-	if !builder.standardOptimizations || builder.currentEMACache == nil || len(p.Close) == 0 {
+	if !builder.standardOptimizations || len(p.Close) == 0 {
 		return calculateIndicatorValue(task)
 	}
 
@@ -800,6 +853,9 @@ func (builder *historicalEnvironment) calculateCurrentEMAValue(task indicatorTas
 		config, ok := value.(line.ConfigData)
 		if !ok || len(config.Data) < 2 {
 			return value, nil
+		}
+		if builder.currentEMACache == nil {
+			builder.currentEMACache = make(map[string]cachedCurrentEMA)
 		}
 		builder.currentEMACache[item.Name] = cachedCurrentEMA{
 			windowStart: task.windowStart,
@@ -821,7 +877,7 @@ func (entry *cachedCurrentEMA) update(p line.KLinePrice) {
 
 func (builder *historicalEnvironment) calculateCurrentRSIValue(task indicatorTask) (interface{}, error) {
 	item, p := task.item, task.price
-	if !builder.standardOptimizations || builder.currentRSICache == nil || len(p.Close) < 2 {
+	if !builder.standardOptimizations || len(p.Close) < 2 {
 		return calculateIndicatorValue(task)
 	}
 
@@ -836,13 +892,17 @@ func (builder *historicalEnvironment) calculateCurrentRSIValue(task indicatorTas
 			return value, nil
 		}
 		var avgGain, avgLoss float64
-		if buf := builder.replayBuffers[item.Name]; buf != nil && buf.seeded {
+		if slot := builder.replayBuffers[item.Name]; slot != nil && slot.buf != nil && slot.buf.seeded {
+			buf := slot.buf
 			avgGain, avgLoss = buf.seed[0], buf.seed[1]
 		} else {
 			avgGain, avgLoss, err = completedRSIState(p.Close[1:], item.Period)
 		}
 		if err != nil {
 			return value, nil // full calculation succeeded; keep the legacy result if state caching is unavailable
+		}
+		if builder.currentRSICache == nil {
+			builder.currentRSICache = make(map[string]cachedCurrentRSI)
 		}
 		builder.currentRSICache[item.Name] = cachedCurrentRSI{
 			windowStart:   task.windowStart,
@@ -922,7 +982,7 @@ func rsiValue(avgGain, avgLoss float64) float64 {
 
 func (builder *historicalEnvironment) calculateCurrentADXValue(task indicatorTask) (interface{}, error) {
 	item, p := task.item, task.price
-	if !builder.standardOptimizations || builder.currentADXCache == nil || len(p.High) < 2 || len(p.Low) < 2 || len(p.Close) < 2 {
+	if !builder.standardOptimizations || len(p.High) < 2 || len(p.Low) < 2 || len(p.Close) < 2 {
 		return calculateIndicatorValue(task)
 	}
 
@@ -937,13 +997,17 @@ func (builder *historicalEnvironment) calculateCurrentADXValue(task indicatorTas
 			return value, nil
 		}
 		var smoothedTR, smoothedPlusDM, smoothedMinusDM float64
-		if buf := builder.replayBuffers[item.Name]; buf != nil && buf.seeded {
+		if slot := builder.replayBuffers[item.Name]; slot != nil && slot.buf != nil && slot.buf.seeded {
+			buf := slot.buf
 			smoothedTR, smoothedPlusDM, smoothedMinusDM = buf.seed[0], buf.seed[1], buf.seed[2]
 		} else {
 			smoothedTR, smoothedPlusDM, smoothedMinusDM, err = completedADXDirectionalState(p.High[1:], p.Low[1:], p.Close[1:], item.Period)
 		}
 		if err != nil {
 			return value, nil // preserve the legacy value if state caching is unavailable
+		}
+		if builder.currentADXCache == nil {
+			builder.currentADXCache = make(map[string]cachedCurrentADX)
 		}
 		builder.currentADXCache[item.Name] = cachedCurrentADX{
 			windowStart:     task.windowStart,

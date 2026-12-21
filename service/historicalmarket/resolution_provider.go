@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -52,6 +53,9 @@ type ResolutionProvider interface {
 }
 
 type AdaptiveResolutionProvider struct {
+	replayOnly              bool
+	missingSeconds          PublicDataArchiveSpec
+	sparse                  sparseBlock
 	repo                    *Repository
 	public                  *PublicDataClient
 	mu                      sync.Mutex
@@ -61,17 +65,26 @@ type AdaptiveResolutionProvider struct {
 	archiveParseDuration    time.Duration
 	sparseQueryDuration     time.Duration
 	minuteTrades            *minuteTradeSnapshot
+	writer                  frameWriter
+	reader                  frameReader
+	lastTradeArchive        PublicDataArchive
 	writeSparse             bool // legacy constructor keeps writes; default backtest uses verified ZIP cache
 }
 
-// Only one fully verified minute is retained per provider/run. The trades are
+// Each provider points at one fully verified active minute. The trades are
 // already sorted by (TradeTime, TradeID) and are immutable after publication.
 // This avoids reopening the daily ZIP for each child-second ROI check.
 type minuteTradeSnapshot struct {
 	market, symbol         string
 	start, end             int64
-	rows                   []PublicDataTrade
+	rows                   []ReplayTrade
+	packed                 []byte
+	columnar               bool
+	derived                derivedSeconds
 	archiveURL, archiveSHA string
+	seconds                [60]string
+	offsets                [61]int
+	barIndex               [60]uint8
 }
 
 func DefaultAdaptiveResolutionProvider() (ResolutionProvider, error) {
@@ -86,8 +99,8 @@ func DefaultAdaptiveResolutionProvider() (ResolutionProvider, error) {
 	downloadTimeoutMinutes, _ := config.Int("binance::public_data_download_timeout_minutes")
 	client, err := NewPublicDataClient(PublicDataClientConfig{
 		ProxyURL: proxyURL, CacheDir: filepath.Join(tempRootDir, "adaptive-um-archives"),
-		MaxCacheBytes: adaptiveArchiveCacheMaxBytes(cacheGB),
-		Timeout:       adaptiveArchiveDownloadTimeout(downloadTimeoutMinutes),
+		BuildTradeFrames: true, MaxCacheBytes: adaptiveArchiveCacheMaxBytes(cacheGB),
+		Timeout: adaptiveArchiveDownloadTimeout(downloadTimeoutMinutes),
 	})
 	if err != nil {
 		return nil, err
@@ -150,7 +163,11 @@ func (provider *AdaptiveResolutionProvider) Close() error {
 	}
 	provider.mu.Lock()
 	provider.minuteTrades = nil
+	provider.lastTradeArchive = PublicDataArchive{}
+	provider.replayOnly = false
 	provider.mu.Unlock()
+	provider.reader.close()
+	provider.writer.close()
 	return provider.public.Close()
 }
 
@@ -192,7 +209,17 @@ func (provider *AdaptiveResolutionProvider) MinuteBars(ctx context.Context, mark
 	return rows, evidence, nil
 }
 
+// Public callers own their result. Only the read-only replay view may
+// borrow the verified minute storage across concurrently running engines.
 func (provider *AdaptiveResolutionProvider) SecondBars(ctx context.Context, market, symbol string, start, end int64) ([]Kline, ResolutionEvidence, error) {
+	bars, e, err := provider.secondBars(ctx, market, symbol, start, end)
+	if e.Resolution == "1s_from_trades" {
+		bars = append([]Kline(nil), bars...)
+	}
+	return bars, e, err
+}
+
+func (provider *AdaptiveResolutionProvider) secondBars(ctx context.Context, market, symbol string, start, end int64) ([]Kline, ResolutionEvidence, error) {
 	if err := validateRange(market, symbol, start, end); err != nil {
 		return nil, ResolutionEvidence{}, err
 	}
@@ -201,7 +228,13 @@ func (provider *AdaptiveResolutionProvider) SecondBars(ctx context.Context, mark
 	provider.minuteTrades = nil
 	provider.mu.Unlock()
 	queryStarted := time.Now()
-	local, err := provider.repo.LoadSparseSecondBars(ctx, market, symbol, start, end)
+	var local []Kline
+	var err error
+	if !provider.sparseBlockEmpty(ctx, market, symbol, start, end) {
+		local, err = provider.repo.LoadSparseSecondBars(ctx, market, symbol, start, end)
+	} else {
+		err = ctx.Err()
+	}
 	provider.addSparseQuery(time.Since(queryStarted))
 	if err != nil {
 		return nil, ResolutionEvidence{}, err
@@ -241,7 +274,7 @@ func (provider *AdaptiveResolutionProvider) SecondBars(ctx context.Context, mark
 	}
 	spec := PublicDataArchiveSpec{Kind: ArchiveKindKlines, Period: ArchivePeriodDaily, Symbol: symbol, Interval: SparseSecondInterval, Date: date}
 	fetchStarted := time.Now()
-	archive, fetchErr := provider.public.FetchArchive(ctx, spec)
+	archive, fetchErr := provider.fetchReplaySeconds(ctx, spec)
 	if fetchErr == nil {
 		provider.recordArchive(archive, time.Since(fetchStarted))
 		parseStarted := time.Now()
@@ -262,21 +295,21 @@ func (provider *AdaptiveResolutionProvider) SecondBars(ctx context.Context, mark
 		return nil, ResolutionEvidence{}, fetchErr
 	}
 
-	trades, tradeEvidence, err := provider.Trades(ctx, market, symbol, start, end)
+	var derived derivedSeconds
+	trades, tradeEvidence, err := provider.loadTrades(ctx, market, symbol, start, end, &derived)
 	if err != nil {
 		if fetchErr != nil {
 			return nil, ResolutionEvidence{}, fmt.Errorf("1s archive unavailable (%v) and trades fallback failed: %w", fetchErr, err)
 		}
 		return nil, ResolutionEvidence{}, fmt.Errorf("1s archive incomplete and trades fallback failed: %w", err)
 	}
-	if len(trades) == 0 {
+	if tradeEvidence.Rows == 0 {
 		return nil, ResolutionEvidence{}, fmt.Errorf("verified trades archive contains no trades for %s %d-%d", strings.ToUpper(symbol), start, end)
 	}
-	bars := aggregateTradesToSeconds(trades, start, end)
-	rangeTag := resolutionRangeTag(start, end)
-	for i := range bars {
-		bars[i].SourceRef = tradeEvidence.SourceRef + "&derived=trades&" + rangeTag
+	if derived.hash == "" {
+		derived = deriveSeconds(trades, tradeEvidence.SourceRef, start, end)
 	}
+	bars := derived.bars
 	if provider.writeSparse {
 		if _, err := provider.repo.StoreSparseSecondBars(ctx, bars); err != nil {
 			return nil, ResolutionEvidence{}, err
@@ -284,13 +317,42 @@ func (provider *AdaptiveResolutionProvider) SecondBars(ctx context.Context, mark
 	}
 	evidence := ResolutionEvidence{
 		Resolution: "1s_from_trades", SourceRef: tradeEvidence.SourceRef, ArchiveURL: tradeEvidence.ArchiveURL,
-		ArchiveSHA256: tradeEvidence.ArchiveSHA256, Rows: len(bars), EvidenceHash: klineEvidenceHash("second-from-trades", start, end, bars),
+		ArchiveSHA256: tradeEvidence.ArchiveSHA256, Rows: len(bars), EvidenceHash: derived.hash,
 		CacheHit: tradeEvidence.CacheHit,
 	}
 	return bars, evidence, nil
 }
 
 func (provider *AdaptiveResolutionProvider) Trades(ctx context.Context, market, symbol string, start, end int64) ([]PublicDataTrade, ResolutionEvidence, error) {
+	return provider.loadTrades(ctx, market, symbol, start, end, nil)
+}
+
+// Reuse URL and manifest metadata within a replay, but recheck the
+// source path on every minute. Replacements go through full verification.
+func (p *AdaptiveResolutionProvider) replayArchive(ctx context.Context, spec PublicDataArchiveSpec) (PublicDataArchive, error) {
+	p.mu.Lock()
+	active, previous := p.replayOnly, p.lastTradeArchive
+	p.mu.Unlock()
+	if active && previous.Spec == spec && previous.SHA256 != "" {
+		if info, err := os.Stat(previous.Path); err == nil && verifiedArchiveUnchanged(previous.Path, previous.SHA256, info) {
+			previous.FromCache = true
+			return previous, nil
+		}
+	}
+	a, err := p.public.FetchArchive(ctx, spec)
+	if active && err == nil {
+		p.mu.Lock()
+		if p.replayOnly {
+			p.lastTradeArchive = a
+		}
+		p.mu.Unlock()
+	}
+	return a, err
+}
+
+// SecondBars requests a derived frame, so it needs only the digest of
+// the bars. Direct Trades calls always hash and return the actual rows.
+func (provider *AdaptiveResolutionProvider) loadTrades(ctx context.Context, market, symbol string, start, end int64, parent *derivedSeconds) ([]PublicDataTrade, ResolutionEvidence, error) {
 	if err := validateRange(market, symbol, start, end); err != nil {
 		return nil, ResolutionEvidence{}, err
 	}
@@ -301,7 +363,13 @@ func (provider *AdaptiveResolutionProvider) Trades(ctx context.Context, market, 
 		return rows, evidence, nil
 	}
 	queryStarted := time.Now()
-	local, err := provider.repo.LoadSparseTrades(ctx, market, symbol, start, end)
+	var local []PublicDataTrade
+	var err error
+	if parent == nil || !provider.sparseBlockEmpty(ctx, market, symbol, start, end) {
+		local, err = provider.repo.LoadSparseTrades(ctx, market, symbol, start, end)
+	} else {
+		err = ctx.Err()
+	}
 	provider.addSparseQuery(time.Since(queryStarted))
 	if err != nil {
 		return nil, ResolutionEvidence{}, err
@@ -311,7 +379,10 @@ func (provider *AdaptiveResolutionProvider) Trades(ctx context.Context, market, 
 		provider.mu.Lock()
 		provider.stats.TradeCacheHits++
 		provider.mu.Unlock()
-		evidence := ResolutionEvidence{Resolution: "trades", Rows: len(local), CacheHit: true, EvidenceHash: tradeEvidenceHash(start, end, local)}
+		evidence := ResolutionEvidence{Resolution: "trades", Rows: len(local), CacheHit: true}
+		if parent == nil {
+			evidence.EvidenceHash = tradeEvidenceHash(start, end, local)
+		}
 		if len(local) > 0 {
 			evidence.SourceRef = local[0].SourceRef
 			evidence.ArchiveSHA256 = local[0].ArchiveSHA256
@@ -327,31 +398,71 @@ func (provider *AdaptiveResolutionProvider) Trades(ctx context.Context, market, 
 		return nil, ResolutionEvidence{}, err
 	}
 	fetchStarted := time.Now()
-	archive, err := provider.public.FetchArchive(ctx, PublicDataArchiveSpec{Kind: ArchiveKindTrades, Period: ArchivePeriodDaily, Symbol: symbol, Date: date})
+	archive, err := provider.replayArchive(ctx, PublicDataArchiveSpec{Kind: ArchiveKindTrades, Period: ArchivePeriodDaily, Symbol: symbol, Date: date})
 	if err != nil {
 		return nil, ResolutionEvidence{}, err
 	}
 	provider.recordArchive(archive, time.Since(fetchStarted))
+	sourceRef := archive.URL + "#sha256=" + archive.SHA256 + "&" + rangeTag
+	evidence := ResolutionEvidence{
+		Resolution: "trades", SourceRef: sourceRef, ArchiveURL: archive.URL, ArchiveSHA256: archive.SHA256, CacheHit: archive.FromCache,
+	}
+	// Only private minute loads may borrow a shared slice. An external
+	// Trades caller can mutate its result, so keep that snapshot separate.
+	fullMinute := !provider.writeSparse && len(local) == 0 && start%60_000 == 0 && end-start == 59_999
+	share := parent != nil && fullMinute && archive.SHA256 != ""
+	key := minuteKey{market, strings.ToUpper(symbol), archive.URL, archive.SHA256, start}
+	if share {
+		frame := verifiedMinutes.get(key)
+		if frame == nil && !provider.public.ownsCacheDir {
+			started := time.Now()
+			frame = provider.reader.read(archive.Path, key, frameBatch)
+			provider.addArchiveParse(time.Since(started))
+			if frame != nil {
+				verifiedMinutes.add(key, frame)
+			}
+		}
+		if frame != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, ResolutionEvidence{}, err
+			}
+			provider.mu.Lock()
+			provider.minuteTrades = frame
+			provider.mu.Unlock()
+			evidence.Rows = frame.rowCount()
+			*parent = frame.derived
+			return nil, evidence, nil
+		}
+	}
 	parseStarted := time.Now()
-	rows, err := provider.public.ParseTrades(ctx, archive, start, end)
+	rows, err := provider.public.parseTrades(ctx, archive, start, end, share)
 	provider.addArchiveParse(time.Since(parseStarted))
 	if err != nil {
 		return nil, ResolutionEvidence{}, err
 	}
-	sourceRef := archive.URL + "#sha256=" + archive.SHA256 + "&" + rangeTag
-	for i := range rows {
-		rows[i].SourceRef = sourceRef
-		rows[i].ArchiveSHA256 = archive.SHA256
-	}
-	// No pre-existing sparse trades for this entire minute: each child-second
-	// would use the same verified archive. Reuse the exact parsed rows instead
-	// of repeating SQL, ZIP inflation and CSV decoding up to 60 times.
-	if !provider.writeSparse && len(local) == 0 && len(rows) > 0 && start%60_000 == 0 && end-start == 59_999 {
-		provider.mu.Lock()
-		provider.minuteTrades = &minuteTradeSnapshot{
-			market: market, symbol: strings.ToUpper(symbol), start: start, end: end,
-			rows: rows, archiveURL: archive.URL, archiveSHA: archive.SHA256,
+	if !share {
+		for i := range rows {
+			rows[i].SourceRef = sourceRef
+			rows[i].ArchiveSHA256 = archive.SHA256
 		}
+	}
+	if fullMinute && len(rows) > 0 {
+		var frame *minuteTradeSnapshot
+		if share {
+			frame = newDerivedMinute(ctx, key, rows)
+			*parent = frame.derived
+			if err := ctx.Err(); err != nil {
+				return nil, ResolutionEvidence{}, err
+			}
+			if !provider.public.ownsCacheDir {
+				provider.writer.submit(ctx, archive.Path, key, frame, provider.public.maxCacheBytes)
+			}
+			verifiedMinutes.add(key, frame)
+		} else {
+			frame = &minuteTradeSnapshot{market: market, symbol: key.symbol, start: start, end: end, rows: packMinuteTrades(rows), archiveURL: archive.URL, archiveSHA: archive.SHA256}
+		}
+		provider.mu.Lock()
+		provider.minuteTrades = frame
 		provider.mu.Unlock()
 	}
 	if provider.writeSparse && len(rows) > 0 {
@@ -359,9 +470,9 @@ func (provider *AdaptiveResolutionProvider) Trades(ctx context.Context, market, 
 			return nil, ResolutionEvidence{}, err
 		}
 	}
-	evidence := ResolutionEvidence{
-		Resolution: "trades", SourceRef: sourceRef, ArchiveURL: archive.URL, ArchiveSHA256: archive.SHA256,
-		Rows: len(rows), CacheHit: archive.FromCache, EvidenceHash: tradeEvidenceHash(start, end, rows),
+	evidence.Rows = len(rows)
+	if parent == nil {
+		evidence.EvidenceHash = tradeEvidenceHash(start, end, rows)
 	}
 	return rows, evidence, nil
 }
@@ -382,18 +493,30 @@ func (provider *AdaptiveResolutionProvider) reuseMinuteTrades(market, symbol str
 	provider.stats.MinuteTradeReuseHits++
 	provider.mu.Unlock()
 
-	first := sort.Search(len(frame.rows), func(i int) bool { return frame.rows[i].TradeTime >= start })
-	last := sort.Search(len(frame.rows), func(i int) bool { return frame.rows[i].TradeTime > end })
+	first := sort.Search(frame.rowCount(), func(i int) bool { return frame.row(i).TradeTime >= start })
+	last := sort.Search(frame.rowCount(), func(i int) bool { return frame.row(i).TradeTime > end })
 	rows := make([]PublicDataTrade, last-first)
 	sourceRef := frame.archiveURL + "#sha256=" + frame.archiveSHA + "&" + resolutionRangeTag(start, end)
 	for i := range rows {
-		rows[i] = frame.rows[first+i]
-		rows[i].SourceRef = sourceRef
+		r := frame.row(first + i)
+		rows[i] = PublicDataTrade{
+			Market: frame.market, Symbol: frame.symbol, Source: SourceBinancePublicData,
+			SourceRef: sourceRef, ArchiveSHA256: frame.archiveSHA,
+			TradeID: r.TradeID, TradeTime: r.TradeTime, Price: r.Price,
+			Quantity: r.Quantity, QuoteQuantity: r.QuoteQuantity, IsBuyerMaker: r.IsBuyerMaker,
+		}
 	}
 	evidence := ResolutionEvidence{
 		Resolution: "trades", SourceRef: sourceRef, ArchiveURL: frame.archiveURL,
 		ArchiveSHA256: frame.archiveSHA, Rows: len(rows), CacheHit: true,
-		EvidenceHash: tradeEvidenceHash(start, end, rows),
+	}
+	if start%1000 == 0 && end-start == 999 {
+		evidence.EvidenceHash = frame.seconds[(start-frame.start)/1000]
+		if evidence.EvidenceHash == "" {
+			evidence.EvidenceHash = archiveSecondDigest(start, end, rows)
+		}
+	} else {
+		evidence.EvidenceHash = tradeEvidenceHash(start, end, rows)
 	}
 	return rows, evidence, true
 }
@@ -550,16 +673,15 @@ func aggregateTradesToSeconds(trades []PublicDataTrade, start, end int64) []Klin
 	if len(trades) == 0 {
 		return nil
 	}
-	ordered := append([]PublicDataTrade(nil), trades...)
-	sort.Slice(ordered, func(i, j int) bool {
-		if ordered[i].TradeTime == ordered[j].TradeTime {
-			return ordered[i].TradeID < ordered[j].TradeID
-		}
-		return ordered[i].TradeTime < ordered[j].TradeTime
-	})
-	result := make([]Kline, 0)
+	ordered := trades
+	if !tradesOrdered(ordered) {
+		ordered = append([]PublicDataTrade(nil), trades...)
+		sortTrades(ordered)
+	}
+	result := make([]Kline, 0, min(len(ordered), 60))
 	var current *Kline
-	for _, trade := range ordered {
+	for i := range ordered {
+		trade := &ordered[i]
 		if trade.TradeTime < start || trade.TradeTime > end || trade.Price <= 0 || math.IsNaN(trade.Price) {
 			continue
 		}

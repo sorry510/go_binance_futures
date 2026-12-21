@@ -22,13 +22,15 @@ type windowExpr struct {
 }
 
 type windowCompiler struct {
-	window    *entryWindow
-	locals    map[string]windowExpr
-	pointer   *float64
-	liveReads int
-	dynamic   int
-	ordered   bool
-	cost      int
+	window       *entryWindow
+	locals       map[string]windowExpr
+	pointer      *float64
+	liveReads    int
+	ticks        *adaptiveTicks
+	trackedReads int
+	dynamic      int
+	ordered      bool
+	cost         int
 }
 
 const liveMinute uint64 = 1 << 63
@@ -53,6 +55,9 @@ func cachedValue[T any](w *entryWindow, version *uint64, eval func() T) func() T
 	var saved, epoch, inputs uint64
 	var expires int64
 	var value T
+	if _, series := any(value).([]float64); series && !w.closing {
+		w.resets = append(w.resets, func() { var zero T; value = zero })
+	}
 	return func() T {
 		if saved != *version {
 			if epoch != w.epoch || w.now >= expires {
@@ -168,6 +173,13 @@ func (c *windowCompiler) compileNode(node ast.Node) windowExpr {
 			switch n.Value {
 			case "ROI":
 				c.liveReads++
+				if t := c.ticks; t != nil {
+					c.trackedReads++
+					return floatExpr(func() float64 {
+						t.inputs |= tickPrice
+						return t.window.env["ROI"].(float64)
+					}, true)
+				}
 				return floatExpr(func() float64 { return c.window.env["ROI"].(float64) }, true)
 			case "OpenStrategyHash":
 				return windowExpr{eval: func() any { return c.window.position.OpenStrategyHash }}
@@ -176,6 +188,13 @@ func (c *windowCompiler) compileNode(node ast.Node) windowExpr {
 		if n.Value == "NowPrice" {
 			c.window.price = true
 			c.liveReads++
+			if t := c.ticks; t != nil {
+				c.trackedReads++
+				return floatExpr(func() float64 {
+					t.inputs |= tickPrice
+					return t.window.env["NowPrice"].(float64)
+				}, true)
+			}
 			return floatExpr(func() float64 { c.window.observed |= liveMinute; return c.window.env["NowPrice"].(float64) }, true)
 		}
 		if n.Value == "NowTime" {
@@ -186,6 +205,7 @@ func (c *windowCompiler) compileNode(node ast.Node) windowExpr {
 		v := c.locals[n.Value]
 		if v.live {
 			c.liveReads++
+			c.trackedReads++ // The initializer accounts for its own dependencies.
 		}
 		return v
 	case *ast.PointerNode:
@@ -249,6 +269,9 @@ func (c *windowCompiler) compileNode(node ast.Node) windowExpr {
 			return windowExpr{eval: func() any { return !v.eval().(bool) }, live: v.live}
 		}
 	case *ast.BinaryNode:
+		if c.ticks != nil && c.pointer == nil && tickLogical(n) {
+			return c.tickProgram(n)
+		}
 		if n.Operator == "in" {
 			left := c.compile(n.Left)
 			right, live := c.seriesValues(n.Right)
@@ -293,6 +316,27 @@ func (c *windowCompiler) compileNode(node ast.Node) windowExpr {
 			return c.logical(a, b, false)
 		case "||", "or":
 			return c.logical(a, b, true)
+		}
+		if c.ticks != nil && c.pointer == nil && n.Operator == "-" && a.number != nil && b.number != nil && sameTickScalar(n.Left, n.Right) {
+			return c.tickDifference(a)
+		}
+		// Reverse literal comparisons only. Evaluating a general right
+		// operand first could change the order of runtime errors.
+		if c.ticks != nil && c.pointer == nil && b.number != nil && b.live {
+			switch n.Left.(type) {
+			case *ast.IntegerNode, *ast.FloatNode:
+				if op := reverseTickComparison[n.Operator]; op != "" {
+					reversed := &ast.BinaryNode{Left: n.Right, Right: n.Left, Operator: op}
+					if cmp := c.tickComparison(reversed, b, a); cmp.eval != nil {
+						return cmp
+					}
+				}
+			}
+		}
+		if c.ticks != nil && c.pointer == nil && !b.live && a.number != nil {
+			if cmp := c.tickComparison(n, a, b); cmp.eval != nil {
+				return cmp
+			}
 		}
 		if !c.window.closing && !c.ordered && c.pointer == nil && !b.live && (n.Operator == ">" || n.Operator == "<") && isMinutePrice(n.Left) {
 			return c.priceComparison(n.Operator, a, b)
@@ -674,6 +718,12 @@ func (c *windowCompiler) predicateGroup(terms []windowExpr) windowExpr {
 		return terms[0]
 	}
 	w := c.window
+	var original []windowExpr
+	w.resets = append(w.resets, func() {
+		if original != nil {
+			copy(terms, original)
+		}
+	})
 	return windowExpr{eval: func() any {
 		parent := w.observed
 		var passed uint64
@@ -681,6 +731,9 @@ func (c *windowCompiler) predicateGroup(terms []windowExpr) windowExpr {
 			w.observed = parent
 			if !term.eval().(bool) {
 				if i > 0 {
+					if original == nil {
+						original = append([]windowExpr(nil), terms...)
+					}
 					terms[0], terms[i] = term, terms[0]
 				}
 				return false

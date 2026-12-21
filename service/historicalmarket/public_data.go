@@ -2,6 +2,8 @@ package historicalmarket
 
 import (
 	"archive/zip"
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/csv"
@@ -20,6 +22,7 @@ import (
 
 	"go_binance_futures/binanceproxy"
 
+	"github.com/klauspost/compress/flate"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -71,26 +74,28 @@ type PublicDataTrade struct {
 }
 
 type PublicDataClientConfig struct {
-	BaseURL       string
-	ProxyURL      string
-	CacheDir      string
-	TempRootDir   string
-	MaxCacheBytes int64 // optional byte budget for a persistent CacheDir; 0 disables cleanup
-	Timeout       time.Duration
-	MaxRetries    int
-	RetryBackoff  time.Duration
-	HTTPClient    *http.Client
+	BuildTradeFrames bool // Prepare binary minutes after verified daily trade downloads.
+	BaseURL          string
+	ProxyURL         string
+	CacheDir         string
+	TempRootDir      string
+	MaxCacheBytes    int64 // optional byte budget for a persistent CacheDir; 0 disables cleanup
+	Timeout          time.Duration
+	MaxRetries       int
+	RetryBackoff     time.Duration
+	HTTPClient       *http.Client
 }
 
 type PublicDataClient struct {
-	baseURL       string
-	httpClient    *http.Client
-	cacheDir      string
-	ownsCacheDir  bool
-	maxCacheBytes int64
-	heldArchives  map[string]struct{}
-	maxRetries    int
-	retryBackoff  time.Duration
+	buildTradeFrames bool
+	baseURL          string
+	httpClient       *http.Client
+	cacheDir         string
+	ownsCacheDir     bool
+	maxCacheBytes    int64
+	heldArchives     map[string]struct{}
+	maxRetries       int
+	retryBackoff     time.Duration
 
 	mu          sync.Mutex
 	archives    map[string]PublicDataArchive
@@ -101,6 +106,10 @@ type PublicDataClient struct {
 	parseMu        sync.Mutex
 	klineScanner   *publicDataCSVScanner
 	tradeScanner   *publicDataCSVScanner
+	indexAttempt   string
+	replayEnd      int64
+	demandRead     bool
+	prefetch       *indexPrefetch
 	scannerOpens   int
 	scannerRewinds int
 }
@@ -159,7 +168,7 @@ func NewPublicDataClient(config PublicDataClientConfig) (*PublicDataClient, erro
 		maxRetries = 2
 	}
 	return &PublicDataClient{
-		baseURL: baseURL, httpClient: client, cacheDir: cacheDir, ownsCacheDir: ownsCacheDir,
+		buildTradeFrames: config.BuildTradeFrames, baseURL: baseURL, httpClient: client, cacheDir: cacheDir, ownsCacheDir: ownsCacheDir,
 		maxCacheBytes: config.MaxCacheBytes, heldArchives: make(map[string]struct{}),
 		maxRetries: maxRetries, retryBackoff: retryBackoff, archives: map[string]PublicDataArchive{}, unavailable: map[string]struct{}{},
 	}, nil
@@ -170,6 +179,7 @@ func (client *PublicDataClient) Close() error {
 		return nil
 	}
 	client.parseMu.Lock()
+	client.finishPrefetch(true)
 	closePublicDataCSVScanner(client.klineScanner)
 	closePublicDataCSVScanner(client.tradeScanner)
 	client.klineScanner = nil
@@ -296,6 +306,7 @@ func (client *PublicDataClient) FetchArchive(ctx context.Context, spec PublicDat
 		client.mu.Lock()
 		client.archives[archiveURL] = archive
 		client.mu.Unlock()
+		client.scheduleTradeFrames(ctx, archive)
 		return archive, nil
 	})
 	select {
@@ -326,9 +337,8 @@ func (client *PublicDataClient) cachedArchive(spec PublicDataArchiveSpec, archiv
 	client.mu.Lock()
 	archive, ok := client.archives[archiveURL]
 	if ok {
-		if _, err := os.Stat(archive.Path); err == nil {
-			now := time.Now()
-			_ = os.Chtimes(archive.Path, now, now)
+		if info, err := os.Stat(archive.Path); err == nil && info.Mode().IsRegular() && info.Size() == archive.Size &&
+			(archiveChangeTime(info) == 0 || verifiedArchiveUnchanged(archive.Path, archive.SHA256, info)) {
 			client.mu.Unlock()
 			return archive, true
 		}
@@ -599,9 +609,15 @@ func (client *PublicDataClient) ParseKlines(ctx context.Context, archive PublicD
 }
 
 func (client *PublicDataClient) ParseTrades(ctx context.Context, archive PublicDataArchive, start, end int64) ([]PublicDataTrade, error) {
+	return client.parseTrades(ctx, archive, start, end, false)
+}
+
+func (client *PublicDataClient) parseTrades(ctx context.Context, archive PublicDataArchive, start, end int64, useIndex bool) ([]PublicDataTrade, error) {
 	client.notifyActivity("parsing_intrabar_archive")
 	rows := make([]PublicDataTrade, 0, 1024)
-	err := client.readPublicDataCSVRange(ctx, archive, start, end, 4, true, func(record []string, rowNumber int) error {
+	sourceRef := archive.URL + "#sha256=" + archive.SHA256
+	symbol := strings.ToUpper(archive.Spec.Symbol)
+	err := client.readPublicDataCSVRange(ctx, archive, start, end, 4, useIndex, func(record []string, rowNumber int) error {
 		if len(record) < 6 {
 			return fmt.Errorf("trade CSV row %d has %d columns", rowNumber, len(record))
 		}
@@ -639,9 +655,8 @@ func (client *PublicDataClient) ParseTrades(ctx context.Context, archive PublicD
 		if err != nil {
 			return fmt.Errorf("trade CSV row %d maker flag: %w", rowNumber, err)
 		}
-		sourceRef := archive.URL + "#sha256=" + archive.SHA256
 		rows = append(rows, PublicDataTrade{
-			Market: MarketFuturesUSDT, Symbol: strings.ToUpper(archive.Spec.Symbol), Source: SourceBinancePublicData,
+			Market: MarketFuturesUSDT, Symbol: symbol, Source: SourceBinancePublicData,
 			SourceRef: sourceRef, ArchiveSHA256: archive.SHA256, TradeID: tradeID, TradeTime: tradeTime,
 			Price: price, Quantity: quantity, QuoteQuantity: quoteQuantity, IsBuyerMaker: buyerMaker,
 		})
@@ -650,29 +665,55 @@ func (client *PublicDataClient) ParseTrades(ctx context.Context, archive PublicD
 	if err != nil {
 		return nil, err
 	}
+	if !tradesOrdered(rows) {
+		sortTrades(rows)
+	}
+	return rows, nil
+}
+
+func tradesOrdered(rows []PublicDataTrade) bool {
+	for i := 1; i < len(rows); i++ {
+		a, b := &rows[i-1], &rows[i]
+		if a.TradeTime > b.TradeTime || (a.TradeTime == b.TradeTime && a.TradeID > b.TradeID) {
+			return false
+		}
+	}
+	return true
+}
+
+func sortTrades(rows []PublicDataTrade) {
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].TradeTime == rows[j].TradeTime {
 			return rows[i].TradeID < rows[j].TradeID
 		}
 		return rows[i].TradeTime < rows[j].TradeTime
 	})
-	return rows, nil
 }
 
 type publicDataCSVScanner struct {
-	archiveURL  string
-	file        *os.File
-	stream      io.ReadCloser
-	reader      *csv.Reader
-	rowNumber   int
-	lastTime    int64
-	pending     []string
-	pendingRow  int
-	pendingTime int64
-	eof         bool
+	archiveURL, archiveSHA string
+	file                   *os.File
+	stream                 io.ReadCloser
+	reader                 *csv.Reader
+	buffer                 *bufio.Reader
+	skippedLines           int
+	rowNumber              int
+	lastTime               int64
+	pending                []string
+	pendingRow             int
+	pendingTime            int64
+	eof                    bool
+}
+
+func defaultInflater(r io.Reader) io.ReadCloser {
+	return flate.NewReader(bufio.NewReaderSize(r, 256<<10))
 }
 
 func openPublicDataCSVScanner(archive PublicDataArchive) (*publicDataCSVScanner, error) {
+	return openCSVWithInflater(archive, defaultInflater)
+}
+
+func openCSVWithInflater(archive PublicDataArchive, inflate zip.Decompressor) (*publicDataCSVScanner, error) {
 	file, err := os.Open(archive.Path)
 	if err != nil {
 		return nil, err
@@ -687,6 +728,9 @@ func openPublicDataCSVScanner(archive PublicDataArchive) (*publicDataCSVScanner,
 		file.Close()
 		return nil, fmt.Errorf("open public data ZIP: %w", err)
 	}
+	// Buffer the compressed input as well as the CSV stream. Keep archive/zip
+	// in charge of entry sizes and CRC verification.
+	reader.RegisterDecompressor(zip.Deflate, inflate)
 	for _, item := range reader.File {
 		if item.FileInfo().IsDir() || !strings.HasSuffix(strings.ToLower(item.Name), ".csv") {
 			continue
@@ -696,13 +740,43 @@ func openPublicDataCSVScanner(archive PublicDataArchive) (*publicDataCSVScanner,
 			file.Close()
 			return nil, err
 		}
-		csvReader := csv.NewReader(stream)
+		// Overlap inflation with CSV scanning, hashing and rule evaluation.
+		if item.Method == zip.Deflate && item.UncompressedSize64 >= 1<<20 {
+			stream = readAheadCSV(stream)
+		}
+		buffer := bufio.NewReaderSize(stream, 64<<10)
+		csvReader := csv.NewReader(buffer)
 		csvReader.FieldsPerRecord = -1
 		csvReader.ReuseRecord = true
-		return &publicDataCSVScanner{archiveURL: archive.URL, file: file, stream: stream, reader: csvReader}, nil
+		return &publicDataCSVScanner{archiveURL: archive.URL, archiveSHA: archive.SHA256, file: file, stream: stream, reader: csvReader, buffer: buffer}, nil
 	}
 	file.Close()
 	return nil, fmt.Errorf("public data ZIP contains no CSV file")
+}
+
+// A synchronous pipe limits speculation to one block. Join the producer
+// before closing the ZIP file, including on rewind and partial reads.
+type csvReadAhead struct {
+	*io.PipeReader
+	done chan struct{}
+}
+
+func readAheadCSV(src io.ReadCloser) *csvReadAhead {
+	r, w := io.Pipe()
+	stream := &csvReadAhead{r, make(chan struct{})}
+	go func() {
+		defer close(stream.done)
+		defer src.Close()
+		_, err := io.CopyBuffer(w, src, make([]byte, 64<<10))
+		_ = w.CloseWithError(err)
+	}()
+	return stream
+}
+
+func (r *csvReadAhead) Close() error {
+	err := r.PipeReader.Close()
+	<-r.done
+	return err
 }
 
 func closePublicDataCSVScanner(scanner *publicDataCSVScanner) {
@@ -722,17 +796,22 @@ func closePublicDataCSVScanner(scanner *publicDataCSVScanner) {
 // continue from the current decompression position instead of reopening and
 // inflating the same ZIP from byte zero for every candidate minute. If a caller
 // genuinely moves backwards, the scanner is reopened to preserve correctness.
-func (client *PublicDataClient) readPublicDataCSVRange(ctx context.Context, archive PublicDataArchive, start, end int64, timeColumn int, trades bool, visit func([]string, int) error) error {
+func (client *PublicDataClient) readPublicDataCSVRange(ctx context.Context, archive PublicDataArchive, start, end int64, timeColumn int, useIndex bool, visit func([]string, int) error) error {
 	client.parseMu.Lock()
 	defer client.parseMu.Unlock()
 
+	if useIndex && timeColumn == 4 {
+		if block := client.indexedMinute(ctx, archive, start, end); block != nil {
+			return block.visit(ctx, visit)
+		}
+	}
 	scannerSlot := &client.klineScanner
-	if trades {
+	if timeColumn == 4 {
 		scannerSlot = &client.tradeScanner
 	}
 	scanner := *scannerSlot
 	rewind := scanner != nil && scanner.archiveURL == archive.URL && start > 0 && scanner.lastTime > 0 && start <= scanner.lastTime
-	if scanner == nil || scanner.archiveURL != archive.URL || rewind {
+	if scanner == nil || scanner.archiveURL != archive.URL || scanner.archiveSHA != archive.SHA256 || rewind {
 		if rewind {
 			client.scannerRewinds++
 		}
@@ -740,7 +819,11 @@ func (client *PublicDataClient) readPublicDataCSVRange(ctx context.Context, arch
 		closePublicDataCSVScanner(scanner)
 		*scannerSlot = nil
 		var err error
-		scanner, err = openPublicDataCSVScanner(archive)
+		if useIndex && client.demandRead && timeColumn == 4 {
+			scanner, err = openCSVWithInflater(archive, newIndexInflater)
+		} else {
+			scanner, err = openPublicDataCSVScanner(archive)
+		}
 		if err != nil {
 			return err
 		}
@@ -753,6 +836,61 @@ func (client *PublicDataClient) scannerStats() (opens, rewinds int) {
 	client.parseMu.Lock()
 	defer client.parseMu.Unlock()
 	return client.scannerOpens, client.scannerRewinds
+}
+
+// csv.NewReader reuses the supplied bufio.Reader. Skip only complete,
+// unquoted Trade records strictly before the requested range and already in
+// this buffer. Leave headers, unusual timestamps, malformed rows, split
+// records and the first in-range record to encoding/csv. Never read ahead
+// past the buffer, so cancellation and ZIP read errors still reach scanRange.
+func (scanner *publicDataCSVScanner) skipEarlierTrades(start int64) {
+	b := scanner.buffer
+	if b == nil || b.Buffered() == 0 {
+		return
+	}
+	block, _ := b.Peek(b.Buffered())
+	consumed := 0
+	for len(block) > 0 {
+		n := bytes.IndexByte(block, '\n')
+		if n < 0 {
+			break
+		}
+		ts, ok := plainTradeMillis(block[:n])
+		if !ok || ts >= start {
+			break
+		}
+		scanner.lastTime = max(scanner.lastTime, ts)
+		scanner.rowNumber++
+		scanner.skippedLines++
+		consumed += n + 1
+		block = block[n+1:]
+	}
+	_, _ = b.Discard(consumed)
+}
+
+func plainTradeMillis(line []byte) (int64, bool) {
+	if bytes.IndexByte(line, '"') >= 0 {
+		return 0, false
+	}
+	for range 4 {
+		i := bytes.IndexByte(line, ',')
+		if i < 0 {
+			return 0, false
+		}
+		line = line[i+1:]
+	}
+	n := bytes.IndexByte(line, ',')
+	if n < 1 || n > 18 {
+		return 0, false
+	}
+	var value int64
+	for _, digit := range line[:n] {
+		if digit < '0' || digit > '9' {
+			return 0, false
+		}
+		value = value*10 + int64(digit-'0')
+	}
+	return normalizeArchiveMillis(value), true
 }
 
 func (scanner *publicDataCSVScanner) scanRange(ctx context.Context, start, end int64, timeColumn int, visit func([]string, int) error) error {
@@ -774,12 +912,21 @@ func (scanner *publicDataCSVScanner) scanRange(ctx context.Context, start, end i
 			scanner.pendingRow = 0
 			scanner.pendingTime = 0
 		} else {
+			if timeColumn == 4 && scanner.lastTime < start && (end <= 0 || start <= end) {
+				scanner.skipEarlierTrades(start)
+			}
 			row, err := scanner.reader.Read()
 			if errors.Is(err, io.EOF) {
 				scanner.eof = true
 				return nil
 			}
 			if err != nil {
+				if pe, ok := err.(*csv.ParseError); ok && scanner.skippedLines != 0 {
+					adjusted := *pe
+					adjusted.StartLine += scanner.skippedLines
+					adjusted.Line += scanner.skippedLines
+					err = &adjusted
+				}
 				return fmt.Errorf("read public data CSV: %w", err)
 			}
 			scanner.rowNumber++

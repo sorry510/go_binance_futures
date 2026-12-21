@@ -19,7 +19,9 @@ import (
 var ErrInsufficientHistoricalBars = errors.New("insufficient historical bars")
 
 type historicalEnvironment struct {
-	replayBuffers            map[string]*replayBuffer
+	scratch                  *replayScratch
+	bindings                 *bindingPlan
+	replayBuffers            map[string]*replayBufferSlot
 	entry, exit              *entryWindow
 	dataset                  Dataset
 	technology               technology.TechnologyConfig
@@ -81,6 +83,10 @@ func newHistoricalEnvironment(dataset Dataset, technologyJSON string) (*historic
 	if required := line.TechnologyKlineLimit(config); required > warmupBars {
 		warmupBars = required
 	}
+	return bindReplayDataset(dataset, config, warmupBars), nil
+}
+
+func bindReplayDataset(dataset Dataset, config technology.TechnologyConfig, warmupBars int) *historicalEnvironment {
 	intervalMillis := make(map[string]int64, len(dataset.Intervals))
 	for _, interval := range dataset.Intervals {
 		if interval == "1w" || interval == "1M" {
@@ -90,7 +96,7 @@ func newHistoricalEnvironment(dataset Dataset, technologyJSON string) (*historic
 			intervalMillis[interval] = duration.Milliseconds()
 		}
 	}
-	return &historicalEnvironment{dataset: dataset, technology: config, warmupBars: warmupBars, intervalMillis: intervalMillis}, nil
+	return &historicalEnvironment{dataset: dataset, technology: config, warmupBars: warmupBars, intervalMillis: intervalMillis}
 }
 
 func (builder *historicalEnvironment) strategyWarmupReadyAt() (int64, bool, error) {
@@ -212,7 +218,7 @@ func (builder *historicalEnvironment) BuildMinuteClose(asOf int64, minute Bar, p
 				builder.overlays = previous
 				return env, 0, nil
 			}
-			if builder.entry.resumePlan(builder, asOf) || builder.entry.refreshPlan(builder, asOf) {
+			if builder.entry.resumePlan(builder, asOf) || builder.entry.refreshPlan(builder, asOf) || builder.entry.startDirect(builder, asOf) {
 				builder.overlays = previous
 				return builder.entry.env, 0, nil
 			}
@@ -672,30 +678,13 @@ func (builder *historicalEnvironment) klinePriceSeries(symbol, interval string, 
 	if count <= 0 {
 		return line.KLinePrice{}
 	}
-	p := line.KLinePrice{
-		High: make([]float64, 0, count), Low: make([]float64, 0, count),
-		Close: make([]float64, 0, count), Open: make([]float64, 0, count),
-		Amount: make([]float64, 0, count), Qps: make([]float64, 0, count),
-		TakerBuyAmount: make([]float64, 0, count), TakerBuyRatio: make([]float64, 0, count),
-	}
+	buf := builder.scratch.floats(8 * count)
+	col := func(i int) []float64 { return buf[i*count : (i+1)*count : (i+1)*count] }
+	p := line.KLinePrice{High: col(0), Low: col(1), Close: col(2), Open: col(3), Amount: col(4), Qps: col(5), TakerBuyAmount: col(6), TakerBuyRatio: col(7)}
+	i := 0
 	appendBar := func(bar Bar) {
-		p.High = append(p.High, bar.High)
-		p.Low = append(p.Low, bar.Low)
-		p.Close = append(p.Close, bar.Close)
-		p.Open = append(p.Open, bar.Open)
-		p.Amount = append(p.Amount, bar.QuoteVolume)
-		p.TakerBuyAmount = append(p.TakerBuyAmount, bar.TakerBuyQuoteVolume)
-		if bar.QuoteVolume > 0 {
-			p.TakerBuyRatio = append(p.TakerBuyRatio, bar.TakerBuyQuoteVolume/bar.QuoteVolume)
-		} else {
-			p.TakerBuyRatio = append(p.TakerBuyRatio, 0)
-		}
-		seconds := klineQPSDurationSeconds(bar)
-		if seconds > 0 {
-			p.Qps = append(p.Qps, bar.QuoteVolume/seconds)
-		} else {
-			p.Qps = append(p.Qps, 0)
-		}
+		setReplayPrice(p, i, bar, builder.cachedKlineQPSDurationSeconds(bar))
+		i++
 	}
 	canonicalEnd := end
 	if hasOverlay {
